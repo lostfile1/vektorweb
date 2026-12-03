@@ -1,81 +1,52 @@
-#!/usr/bin/env sh
+#!/bin/sh
 set -eu
 
-# VektorWeb Cross-Platform Build Script
-# - Builds native host client + relay by default (./build.sh)
-# - Pass "release" (./build.sh release) to cross-compile vektorweb-relay across
-#   Linux, FreeBSD, OpenBSD, macOS, and Windows (amd64 + arm64) and cross-compile
-#   vektorweb-client.exe for Windows if x86_64-w64-mingw32-gcc is installed.
+# VektorWeb build script (POSIX sh compatible for Linux, FreeBSD, OpenBSD)
+# Builds vektorweb-client, vektorweb-relay, and vektorweb-bot into ./bin/
 
-MODE="${1:-local}"
-OUT_DIR="bin"
-mkdir -p "$OUT_DIR"
+ROOT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+cd "$ROOT_DIR"
 
-HOST_OS="$(go env GOOS)"
-HOST_ARCH="$(go env GOARCH)"
+BIN_DIR="${BIN_DIR:-$ROOT_DIR/bin}"
+mkdir -p "$BIN_DIR"
 
-echo "==> Tidying Go modules..."
-go mod tidy
-
-build_relay() {
-    os="$1"
-    arch="$2"
-    ext=""
-    if [ "$os" = "windows" ]; then
-        ext=".exe"
+# Optional: if versioned source files exist in repo root, sync them into cmd/*/main.go
+# when TARGET_SYNC=1 is passed (e.g., TARGET_SYNC=1 ./build.sh)
+if [ "${TARGET_SYNC:-0}" = "1" ]; then
+    [ -f "$ROOT_DIR/vektorweb_client_v062.go" ] && mkdir -p "$ROOT_DIR/cmd/vektorweb-client" && cp "$ROOT_DIR/vektorweb_client_v062.go" "$ROOT_DIR/cmd/vektorweb-client/main.go"
+    [ -f "$ROOT_DIR/vektorweb_relay_v039.go" ] && mkdir -p "$ROOT_DIR/cmd/vektorweb-relay" && cp "$ROOT_DIR/vektorweb_relay_v039.go" "$ROOT_DIR/cmd/vektorweb-relay/main.go"
+    if [ -f "$ROOT_DIR/vektorweb_bot_v2_2.go" ]; then
+        mkdir -p "$ROOT_DIR/cmd/vektorweb-bot" && cp "$ROOT_DIR/vektorweb_bot_v2_2.go" "$ROOT_DIR/cmd/vektorweb-bot/main.go"
+    elif [ -f "$ROOT_DIR/vektorweb_bot_v2.go" ]; then
+        mkdir -p "$ROOT_DIR/cmd/vektorweb-bot" && cp "$ROOT_DIR/vektorweb_bot_v2.go" "$ROOT_DIR/cmd/vektorweb-bot/main.go"
     fi
-    out="$OUT_DIR/vektorweb-relay-${os}-${arch}${ext}"
-    if [ "$os" = "$HOST_OS" ] && [ "$arch" = "$HOST_ARCH" ] && [ "$MODE" = "local" ]; then
-        out="$OUT_DIR/vektorweb-relay${ext}"
-    fi
-    echo " -> Building $out (CGO_ENABLED=0)"
-    CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/vektorweb-relay
-}
-
-build_native_client() {
-    ext=""
-    if [ "$HOST_OS" = "windows" ]; then
-        ext=".exe"
-    fi
-    out="$OUT_DIR/vektorweb-client${ext}"
-    echo " -> Building native $out (${HOST_OS}/${HOST_ARCH})"
-    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$out" ./cmd/vektorweb-client
-}
-
-build_windows_client() {
-    if command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-        out="$OUT_DIR/vektorweb-client-windows-amd64.exe"
-        echo " -> Cross-compiling $out via MinGW"
-        CGO_ENABLED=1 GOOS=windows GOARCH=amd64 CC=x86_64-w64-mingw32-gcc \
-            go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$out" ./cmd/vektorweb-client
-    else
-        echo " -> Skipping Windows client cross-compile (x86_64-w64-mingw32-gcc not found)"
-    fi
-}
-
-if [ "$MODE" = "release" ]; then
-    echo "==> Building VektorWeb multi-platform release artifacts..."
-    # Pure-Go relay targets (Linux, FreeBSD, OpenBSD, macOS, Windows)
-    build_relay linux amd64
-    build_relay linux arm64
-    build_relay freebsd amd64
-    build_relay freebsd arm64
-    build_relay openbsd amd64
-    build_relay openbsd arm64
-    build_relay darwin amd64
-    build_relay darwin arm64
-    build_relay windows amd64
-
-    # Native client for current OS + optional Windows .exe cross-build
-    build_native_client
-    if [ "$HOST_OS" != "windows" ]; then
-        build_windows_client
-    fi
-else
-    echo "==> Building native VektorWeb binaries (${HOST_OS}/${HOST_ARCH})..."
-    build_relay "$HOST_OS" "$HOST_ARCH"
-    build_native_client
 fi
 
-echo "==> Done! Artifacts in ./$OUT_DIR/:"
-ls -lh "$OUT_DIR"
+# OpenBSD / FreeBSD / Linux Cgo helper flags for raylib-go
+OS_NAME="$(uname -s)"
+case "$OS_NAME" in
+    OpenBSD)
+        export CGO_CFLAGS="${CGO_CFLAGS:--I/usr/X11R6/include -I/usr/local/include}"
+        export CGO_LDFLAGS="${CGO_LDFLAGS:--L/usr/X11R6/lib -L/usr/local/lib}"
+        ;;
+    FreeBSD)
+        export CGO_CFLAGS="${CGO_CFLAGS:--I/usr/local/include}"
+        export CGO_LDFLAGS="${CGO_LDFLAGS:--L/usr/local/lib}"
+        ;;
+esac
+
+echo "==> Building vektorweb-relay..."
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/vektorweb-relay" ./cmd/vektorweb-relay
+
+if [ -d "$ROOT_DIR/cmd/vektorweb-bot" ]; then
+    echo "==> Building vektorweb-bot..."
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/vektorweb-bot" ./cmd/vektorweb-bot
+fi
+
+if [ "${RELAY_ONLY:-0}" != "1" ]; then
+    echo "==> Building vektorweb-client..."
+    CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o "$BIN_DIR/vektorweb-client" ./cmd/vektorweb-client
+fi
+
+echo "==> Build complete! Binaries in $BIN_DIR:"
+ls -lh "$BIN_DIR"

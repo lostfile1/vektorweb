@@ -257,6 +257,7 @@ type IncomingTransfer struct {
 	FileName   string
 	Hash       string
 	License    *identity.AssetLicense
+	Reviewed   bool
 }
 
 type PendingIncomingFile struct {
@@ -542,6 +543,8 @@ type NetState struct {
 	peers            map[string]*RemotePeer
 	props            map[string]*WorldProp
 	requested        map[string]bool
+	failedAssets     map[string]bool
+	needStateResync  bool
 	assemblies       map[string]*AssetAssembler
 	readyModels      []string
 	invDirty         bool
@@ -648,6 +651,8 @@ func (n *NetState) resetSessionForPortal() {
 	n.peers = make(map[string]*RemotePeer)
 	n.props = make(map[string]*WorldProp)
 	n.requested = make(map[string]bool)
+	n.failedAssets = make(map[string]bool)
+	n.needStateResync = false
 	n.assemblies = make(map[string]*AssetAssembler)
 	n.outgoingXfers = make(map[string]*OutgoingTransfer)
 	n.incomingXfers = nil
@@ -1074,6 +1079,48 @@ func updateLocalWorldTOMLSpawn(worldURL string, pos rl.Vector3) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+const maxClientCacheBytes int64 = 512 * 1024 * 1024
+
+func pruneCacheDir(cacheDir string, maxBytes int64) {
+	entries, err := os.ReadDir(cacheDir)
+	if err != nil {
+		return
+	}
+	type cacheEntry struct {
+		path    string
+		size    int64
+		modTime time.Time
+	}
+	var files []cacheEntry
+	var total int64
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".glb") {
+			continue
+		}
+		p := filepath.Join(cacheDir, e.Name())
+		if info, err := e.Info(); err == nil {
+			files = append(files, cacheEntry{path: p, size: info.Size(), modTime: info.ModTime()})
+			total += info.Size()
+		}
+	}
+	if total <= maxBytes {
+		return
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].modTime.Before(files[j].modTime)
+	})
+	for _, f := range files {
+		if total <= maxBytes {
+			break
+		}
+		if os.Remove(f.path) == nil {
+			total -= f.size
+			_ = os.Remove(f.path + ".license.json")
+			_ = os.Remove(strings.TrimSuffix(f.path, ".glb") + ".world_only")
+		}
+	}
 }
 
 func loadWorldFromURL(rawURL, cacheDir string) (*LoadedWorld, error) {
@@ -1659,6 +1706,7 @@ func main() {
 	_ = os.MkdirAll(avatarsDir, 0755)
 	_ = os.MkdirAll(itemsDir, 0755)
 	_ = os.MkdirAll(exportsDir, 0755)
+	pruneCacheDir(cacheDir, maxClientCacheBytes)
 
 	clientLogPath := filepath.Join(baseDir, "client.log")
 	if st, err := os.Stat(clientLogPath); err == nil && st.Size() > 5*1024*1024 {
@@ -1853,6 +1901,7 @@ func main() {
 		peers:            make(map[string]*RemotePeer),
 		props:            make(map[string]*WorldProp),
 		requested:        make(map[string]bool),
+		failedAssets:     make(map[string]bool),
 		assemblies:       make(map[string]*AssetAssembler),
 		nick:             nick,
 		blockedPeers:     make(map[string]bool),
@@ -2615,9 +2664,10 @@ func main() {
 			localActiveClip = 0
 		}
 
-		// Periodic stale assembly & peer cleanup
+		// Periodic stale assembly, peer cleanup, and cache cap pruning
 		if time.Since(lastJanitor) >= 10*time.Second {
 			lastJanitor = time.Now()
+			pruneCacheDir(cacheDir, maxClientCacheBytes)
 			netState.mu.Lock()
 			for h, asm := range netState.assemblies {
 				if time.Since(asm.CreatedAt) > 30*time.Second {
@@ -2747,13 +2797,18 @@ func main() {
 			luaHUD = ""
 		}
 
-		// Handle incoming client-to-client transfer offer prompt ([Y] Accept / [N] Decline)
+		// Two-step confirmation for incoming client-to-client transfer offers: [C] Confirm Trade -> [Y] Accept & Download / [N] Decline
 		if hasIncomingOffer && pendingDrop == nil {
 			netState.mu.Lock()
 			offer := netState.incomingXfers[0]
 			netState.mu.Unlock()
 
-			if rl.IsKeyPressed(rl.KeyY) {
+			if !offer.Reviewed && rl.IsKeyPressed(rl.KeyC) {
+				netState.mu.Lock()
+				offer.Reviewed = true
+				netState.mu.Unlock()
+				netState.addChat(fmt.Sprintf("[TRANSFER]: Reviewed %s from %s — press [Y] to confirm trade or [N] to decline.", offer.FileName, offer.FromNick))
+			} else if offer.Reviewed && rl.IsKeyPressed(rl.KeyY) {
 				netState.mu.Lock()
 				netState.incomingXfers = netState.incomingXfers[1:]
 				netState.pendingRecvFiles[offer.Hash] = &PendingIncomingFile{
@@ -2777,7 +2832,7 @@ func main() {
 					TargetPub: offer.FromPub,
 					Hash:      offer.Hash,
 				})
-				netState.addChat(fmt.Sprintf("[TRANSFER]: Accepted %s from %s, downloading...", offer.FileName, offer.FromNick))
+				netState.addChat(fmt.Sprintf("[TRANSFER]: Confirmed & accepted %s from %s, downloading...", offer.FileName, offer.FromNick))
 			} else if rl.IsKeyPressed(rl.KeyN) || rl.IsKeyPressed(rl.KeyEscape) {
 				netState.mu.Lock()
 				netState.incomingXfers = netState.incomingXfers[1:]
@@ -3442,6 +3497,15 @@ func main() {
 					velY = 0
 					netState.addChat("[SPAWN]: Returned to world spawn point")
 				}
+				if rl.IsKeyPressed(rl.KeyF5) && !ghostActive {
+					overPos := rl.NewVector3(spawn.X, spawn.Y+14.0, spawn.Z+14.0)
+					cam.Position = overPos
+					cam.Target = rl.NewVector3(spawn.X, spawn.Y-1.0, spawn.Z-2.0)
+					walkMode = false
+					thirdPerson = false
+					velY = 0
+					netState.addChat("[CAMERA]: High overview preset ([F] to return to Walk)")
+				}
 
 				// Look-at interaction: [Delete] removes your targeted prop; [C] clones your prop into Build Mode; [E] interacts with prop or offers trade to peer
 				if lookedAt != nil {
@@ -3855,7 +3919,14 @@ func main() {
 			}
 		}
 
-		if time.Since(lastSync) >= 33*time.Millisecond {
+		netState.mu.Lock()
+		forceSync := netState.needStateResync
+		if forceSync {
+			netState.needStateResync = false
+		}
+		netState.mu.Unlock()
+
+		if forceSync || time.Since(lastSync) >= 33*time.Millisecond {
 			lastSync = time.Now()
 			netState.mu.RLock()
 			curNick := netState.nick
@@ -4660,7 +4731,11 @@ func main() {
 				licInfo = "License: TRANSFERABLE (Bound to your Ed25519 key; resale allowed)"
 			}
 			drawUIText(licInfo, mx+24, my+106, 15, rl.Lime)
-			drawUIText("[Y] Accept & Download   |   [N / Esc] Decline", mx+24, my+175, 18, rl.Gold)
+			if !offer.Reviewed {
+				drawUIText("Step 1/2: Press [C] to review & stage trade   |   [N / Esc] Decline", mx+24, my+175, 17, rl.Gold)
+			} else {
+				drawUIText("Step 2/2: Press [Y] to CONFIRM & Download   |   [N / Esc] Decline", mx+24, my+175, 17, rl.Lime)
+			}
 		}
 
 		if pendingDrop != nil {
@@ -5365,9 +5440,104 @@ func handleChatCommand(
 		}
 		return
 	}
+	if input == "/trades" {
+		ns.mu.RLock()
+		inCnt := len(ns.incomingXfers)
+		outCnt := len(ns.outgoingXfers)
+		for _, inX := range ns.incomingXfers {
+			st := "unreviewed ([C])"
+			if inX.Reviewed {
+				st = "ready to confirm ([Y])"
+			}
+			ns.addChat(fmt.Sprintf("[TRADE IN]: %s (%s) from %s — %s", inX.FileName, inX.AssetKind, inX.FromNick, st))
+		}
+		for _, outX := range ns.outgoingXfers {
+			ns.addChat(fmt.Sprintf("[TRADE OUT]: %s (%s) -> %s (awaiting peer response)", outX.FileName, outX.AssetKind, outX.TargetPub[:minInt(8, len(outX.TargetPub))]))
+		}
+		ns.mu.RUnlock()
+		if inCnt == 0 && outCnt == 0 {
+			ns.addChat("[TRADE]: No active incoming or outgoing transfers.")
+		}
+		return
+	}
 	if input == "/pubkey" {
 		ns.addChat("[PUBKEY]: " + kp.PubHex())
 		log.Printf("Your Ed25519 Public Key: %s", kp.PubHex())
+		return
+	}
+	if input == "/packworld" {
+		stamp := time.Now().Format("20060102_150405")
+		bundleDir := filepath.Join(exportsDir, "pack_"+stamp)
+		_ = os.MkdirAll(bundleDir, 0755)
+
+		ns.mu.RLock()
+		type pSnap struct {
+			id       string
+			hash     string
+			owner    string
+			pos      rl.Vector3
+			yaw      float32
+			pitch    float32
+			roll     float32
+			scale    float32
+			animClip int
+		}
+		var propsList []pSnap
+		hashesSet := make(map[string]bool)
+		for _, pr := range ns.props {
+			propsList = append(propsList, pSnap{
+				id: pr.PropID, hash: pr.Hash, owner: pr.Owner,
+				pos: pr.Pos, yaw: pr.Yaw, pitch: pr.Pitch, roll: pr.Roll,
+				scale: pr.Scale, animClip: pr.AnimClip,
+			})
+			if isValidHex64(pr.Hash) {
+				hashesSet[strings.ToLower(pr.Hash)] = true
+			}
+		}
+		ns.mu.RUnlock()
+
+		copiedGLBs := 0
+		for h := range hashesSet {
+			srcGLB := filepath.Join(ns.cacheDir, h+".glb")
+			if rawGLB, err := os.ReadFile(srcGLB); err == nil && len(rawGLB) > 0 {
+				if os.WriteFile(filepath.Join(bundleDir, h+".glb"), rawGLB, 0644) == nil {
+					copiedGLBs++
+				}
+			}
+		}
+
+		sort.Slice(propsList, func(i, j int) bool { return propsList[i].id < propsList[j].id })
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "[world]\ntitle = %q\nspawn = [%.2f, %.2f, %.2f]\n\n", activeWorldTitle, spawn.X, spawn.Y, spawn.Z)
+		if activeWorld != nil && strings.TrimSpace(activeWorld.Manifest.Audio.StreamURL) != "" {
+			fmt.Fprintf(&sb, "[audio]\nstream_url = %q\ntitle = %q\n\n", activeWorld.Manifest.Audio.StreamURL, activeWorld.Manifest.Audio.Title)
+		}
+		if activeWorld != nil {
+			for _, pt := range activeWorld.Manifest.Portals {
+				if len(pt.Pos) == 3 && pt.URL != "" {
+					rad := pt.Radius
+					if rad <= 0 {
+						rad = 1.6
+					}
+					fmt.Fprintf(&sb, "[[portals]]\nname = %q\nurl = %q\npos = [%.2f, %.2f, %.2f]\nradius = %.2f\n\n",
+						pt.Name, pt.URL, pt.Pos[0], pt.Pos[1], pt.Pos[2], rad)
+				}
+			}
+		}
+		for _, sp := range propsList {
+			s := sp.scale
+			if s <= 0 {
+				s = 1.0
+			}
+			fmt.Fprintf(&sb, "[[props]]\nid = %q\nhash = %q\nowner = %q\npos = [%.3f, %.3f, %.3f]\nyaw = %.2f\nscale = %.2f\nanim_clip = %d\n\n",
+				sp.id, sp.hash, sp.owner, sp.pos.X, sp.pos.Y, sp.pos.Z, sp.yaw, s, sp.animClip)
+		}
+		manifestOut := filepath.Join(bundleDir, "world_pack.toml")
+		if err := os.WriteFile(manifestOut, []byte(sb.String()), 0644); err != nil {
+			ns.addChat("[PACK ERR]: " + err.Error())
+			return
+		}
+		ns.addChat(fmt.Sprintf("[PACK]: Exported world_pack.toml + %d .glb asset(s) to exports/pack_%s/", copiedGLBs, stamp))
 		return
 	}
 	if input == "/exportworld" {
@@ -5787,6 +5957,7 @@ func runRelaySession(ctx context.Context, conn *websocket.Conn, relayHost string
 	ns.conn = conn
 	ns.connected = true
 	ns.relayHost = relayHost
+	ns.needStateResync = true
 	ns.mu.Unlock()
 	ns.addChat("[SYS]: Connected to relay " + relayHost)
 
@@ -6142,7 +6313,8 @@ func handleTransferWhisper(ns *NetState, msg WireMsg) {
 }
 
 func ensureAssetQueued(ns *NetState, hash string) bool {
-	if !isValidHex64(hash) || ns.requested[hash] {
+	hLower := strings.ToLower(hash)
+	if !isValidHex64(hLower) || ns.requested[hLower] || ns.failedAssets[hLower] {
 		return false
 	}
 	cachedPath := filepath.Join(ns.cacheDir, strings.ToLower(hash)+".glb")
@@ -6228,10 +6400,16 @@ func handleIncomingChunk(ns *NetState, msg WireMsg) {
 
 	if !strings.EqualFold(identity.FileSHA256(full), hashLower) {
 		log.Printf("Rejected peer asset %s: SHA-256 mismatch", hashLower[:12])
+		ns.mu.Lock()
+		ns.failedAssets[hashLower] = true
+		ns.mu.Unlock()
 		return
 	}
 	if err := glbguard.ValidateGLB(full, ns.maxAssetB); err != nil {
 		log.Printf("Rejected peer asset %s via glbguard: %v", hashLower[:12], err)
+		ns.mu.Lock()
+		ns.failedAssets[hashLower] = true
+		ns.mu.Unlock()
 		return
 	}
 

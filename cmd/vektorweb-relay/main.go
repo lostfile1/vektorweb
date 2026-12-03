@@ -125,6 +125,7 @@ type StatusResponse struct {
 	PlacementMode string `json:"placement_mode"`
 	Online        int    `json:"online"`
 	Props         int    `json:"props"`
+	Portals       int    `json:"portals,omitempty"`
 	UptimeSec     int64  `json:"uptime_sec"`
 	LastSeenUnix  int64  `json:"last_seen_unix,omitempty"`
 }
@@ -288,6 +289,7 @@ func main() {
 	announceFlag := flag.String("announce", "", "Optional public directory HTTP(S) URL to POST status pings every 60s")
 	adminFlag := flag.String("admin", "", "Comma-separated 64-char hex Ed25519 admin public keys (in addition to world.toml rules.admins)")
 	logFileFlag := flag.String("log", "", "Path to relay log file (defaults to <dir>/relay.log, set 'none' to disable)")
+	templateFlag := flag.String("template", "plaza", "Starter world GLB preset when initializing a new dir: plaza | lounge | skybridge | gallery")
 	verboseFlag := flag.Bool("verbose", false, "Enable verbose P2P chunk, asset, and WebSocket debug logging")
 	flag.Parse()
 
@@ -316,7 +318,7 @@ func main() {
 	_ = mime.AddExtensionType(".toml", "application/toml")
 	_ = mime.AddExtensionType(".lua", "text/x-lua")
 
-	if err := ensureWorldDir(*worldDir, *addr, resolvedDomain); err != nil {
+	if err := ensureWorldDir(*worldDir, *addr, resolvedDomain, *templateFlag); err != nil {
 		log.Fatalf("failed initializing world folder %s: %v", *worldDir, err)
 	}
 
@@ -725,10 +727,12 @@ func (s *RelayServer) reloadConfigFiles(force bool) {
 	}
 
 	if force || !tMod.Equal(s.tomlModTime) {
-		s.tomlModTime = tMod
 		var wc WorldConfigTOML
 		if raw, err := os.ReadFile(tomlPath); err == nil {
-			if _, err := toml.Decode(string(raw), &wc); err == nil {
+			if _, err := toml.Decode(string(raw), &wc); err != nil {
+				log.Printf("Warning: ignoring malformed world.toml hot-reload (%v); keeping last good config", err)
+			} else {
+				s.tomlModTime = tMod
 				if strings.TrimSpace(wc.World.Title) != "" {
 					s.worldTitle = strings.TrimSpace(wc.World.Title)
 				}
@@ -865,7 +869,7 @@ func (s *RelayServer) shutdown() {
 	}
 }
 
-func ensureWorldDir(dir, addr, domain string) error {
+func ensureWorldDir(dir, addr, domain, templateName string) error {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return err
 	}
@@ -880,7 +884,7 @@ func ensureWorldDir(dir, addr, domain string) error {
 
 	envPath := filepath.Join(dir, "environment.glb")
 	if _, err := os.Stat(envPath); os.IsNotExist(err) {
-		if err := os.WriteFile(envPath, buildPlazaGLB(32.0, 0.25, 32.0), 0644); err != nil {
+		if err := os.WriteFile(envPath, buildTemplateGLB(strings.ToLower(strings.TrimSpace(templateName))), 0644); err != nil {
 			return err
 		}
 		created = true
@@ -957,6 +961,228 @@ admins = []
 		log.Printf("Initialized starter world in %s (edit world.toml, environment.glb, or world.lua anytime)", dir)
 	}
 	return nil
+}
+
+func buildTemplateGLB(tmpl string) []byte {
+	switch tmpl {
+	case "lounge":
+		// Enclosed warm lounge deck with perimeter walls and low seating blocks
+		var pos []float32
+		var norm []float32
+		var col []float32
+		var idx []uint16
+		minV := [3]float32{1e9, 1e9, 1e9}
+		maxV := [3]float32{-1e9, -1e9, -1e9}
+		addQuad := func(p0, p1, p2, p3, n [3]float32, c [4]float32) {
+			base := uint16(len(pos) / 3)
+			for _, p := range [4][3]float32{p0, p1, p2, p3} {
+				pos = append(pos, p[0], p[1], p[2])
+				norm = append(norm, n[0], n[1], n[2])
+				col = append(col, c[0], c[1], c[2], c[3])
+				for k := 0; k < 3; k++ {
+					if p[k] < minV[k] {
+						minV[k] = p[k]
+					}
+					if p[k] > maxV[k] {
+						maxV[k] = p[k]
+					}
+				}
+			}
+			idx = append(idx, base, base+1, base+2, base, base+2, base+3)
+		}
+		addBox := func(cx, cy, cz, sx, sy, sz float32, cTop, cSide [4]float32) {
+			hx, hy, hz := sx/2, sy/2, sz/2
+			x0, x1 := cx-hx, cx+hx
+			y0, y1 := cy-hy, cy+hy
+			z0, z1 := cz-hz, cz+hz
+			addQuad([3]float32{x0, y1, z1}, [3]float32{x1, y1, z1}, [3]float32{x1, y1, z0}, [3]float32{x0, y1, z0}, [3]float32{0, 1, 0}, cTop)
+			addQuad([3]float32{x0, y0, z0}, [3]float32{x1, y0, z0}, [3]float32{x1, y0, z1}, [3]float32{x0, y0, z1}, [3]float32{0, -1, 0}, cSide)
+			addQuad([3]float32{x0, y0, z1}, [3]float32{x1, y0, z1}, [3]float32{x1, y1, z1}, [3]float32{x0, y1, z1}, [3]float32{0, 0, 1}, cSide)
+			addQuad([3]float32{x1, y0, z0}, [3]float32{x0, y0, z0}, [3]float32{x0, y1, z0}, [3]float32{x1, y1, z0}, [3]float32{0, 0, -1}, cSide)
+			addQuad([3]float32{x1, y0, z1}, [3]float32{x1, y0, z0}, [3]float32{x1, y1, z0}, [3]float32{x1, y1, z1}, [3]float32{1, 0, 0}, cSide)
+			addQuad([3]float32{x0, y0, z0}, [3]float32{x0, y0, z1}, [3]float32{x0, y1, z1}, [3]float32{x0, y1, z0}, [3]float32{-1, 0, 0}, cSide)
+		}
+		floorC := [4]float32{0.18, 0.14, 0.12, 1.0}
+		wallC := [4]float32{0.24, 0.19, 0.16, 1.0}
+		seatC := [4]float32{0.78, 0.45, 0.18, 1.0}
+		addBox(0, -0.125, 0, 28, 0.25, 28, floorC, floorC)
+		addBox(0, 1.5, -13.8, 28, 3.0, 0.4, wallC, wallC)
+		addBox(0, 1.5, 13.8, 28, 3.0, 0.4, wallC, wallC)
+		addBox(-13.8, 1.5, 0, 0.4, 3.0, 28, wallC, wallC)
+		addBox(13.8, 1.5, 0, 0.4, 3.0, 28, wallC, wallC)
+		addBox(-6, 0.22, -4, 3.2, 0.44, 1.2, seatC, wallC)
+		addBox(6, 0.22, -4, 3.2, 0.44, 1.2, seatC, wallC)
+		addBox(0, 0.22, 0, 2.4, 0.44, 2.4, wallC, seatC)
+		return encodeRawMeshGLB(pos, norm, col, idx, minV, maxV)
+	case "skybridge":
+		// Elevated sky-bridge spanning between two towers with stepped ramps
+		var pos []float32
+		var norm []float32
+		var col []float32
+		var idx []uint16
+		minV := [3]float32{1e9, 1e9, 1e9}
+		maxV := [3]float32{-1e9, -1e9, -1e9}
+		addQuad := func(p0, p1, p2, p3, n [3]float32, c [4]float32) {
+			base := uint16(len(pos) / 3)
+			for _, p := range [4][3]float32{p0, p1, p2, p3} {
+				pos = append(pos, p[0], p[1], p[2])
+				norm = append(norm, n[0], n[1], n[2])
+				col = append(col, c[0], c[1], c[2], c[3])
+				for k := 0; k < 3; k++ {
+					if p[k] < minV[k] {
+						minV[k] = p[k]
+					}
+					if p[k] > maxV[k] {
+						maxV[k] = p[k]
+					}
+				}
+			}
+			idx = append(idx, base, base+1, base+2, base, base+2, base+3)
+		}
+		addBox := func(cx, cy, cz, sx, sy, sz float32, cTop, cSide [4]float32) {
+			hx, hy, hz := sx/2, sy/2, sz/2
+			x0, x1 := cx-hx, cx+hx
+			y0, y1 := cy-hy, cy+hy
+			z0, z1 := cz-hz, cz+hz
+			addQuad([3]float32{x0, y1, z1}, [3]float32{x1, y1, z1}, [3]float32{x1, y1, z0}, [3]float32{x0, y1, z0}, [3]float32{0, 1, 0}, cTop)
+			addQuad([3]float32{x0, y0, z0}, [3]float32{x1, y0, z0}, [3]float32{x1, y0, z1}, [3]float32{x0, y0, z1}, [3]float32{0, -1, 0}, cSide)
+			addQuad([3]float32{x0, y0, z1}, [3]float32{x1, y0, z1}, [3]float32{x1, y1, z1}, [3]float32{x0, y1, z1}, [3]float32{0, 0, 1}, cSide)
+			addQuad([3]float32{x1, y0, z0}, [3]float32{x0, y0, z0}, [3]float32{x0, y1, z0}, [3]float32{x1, y1, z0}, [3]float32{0, 0, -1}, cSide)
+			addQuad([3]float32{x1, y0, z1}, [3]float32{x1, y0, z0}, [3]float32{x1, y1, z0}, [3]float32{x1, y1, z1}, [3]float32{1, 0, 0}, cSide)
+			addQuad([3]float32{x0, y0, z0}, [3]float32{x0, y0, z1}, [3]float32{x0, y1, z1}, [3]float32{x0, y1, z0}, [3]float32{-1, 0, 0}, cSide)
+		}
+		deckC := [4]float32{0.11, 0.16, 0.24, 1.0}
+		railC := [4]float32{0.18, 0.82, 0.94, 1.0}
+		addBox(0, -0.125, 0, 36, 0.25, 36, deckC, [4]float32{0.07, 0.10, 0.15, 1.0})
+		addBox(0, 1.1, 0, 4.5, 0.25, 18.0, deckC, railC)
+		addBox(-2.1, 1.5, 0, 0.2, 0.6, 18.0, railC, railC)
+		addBox(2.1, 1.5, 0, 0.2, 0.6, 18.0, railC, railC)
+		for s := 0; s < 4; s++ {
+			sy := float32(s+1) * 0.24
+			addBox(0, sy-0.12, 10.5-float32(s)*0.55, 4.2, 0.24, 0.65, deckC, railC)
+		}
+		return encodeRawMeshGLB(pos, norm, col, idx, minV, maxV)
+	case "gallery":
+		// Gallery courtyard with display plinths around an open central court
+		var pos []float32
+		var norm []float32
+		var col []float32
+		var idx []uint16
+		minV := [3]float32{1e9, 1e9, 1e9}
+		maxV := [3]float32{-1e9, -1e9, -1e9}
+		addQuad := func(p0, p1, p2, p3, n [3]float32, c [4]float32) {
+			base := uint16(len(pos) / 3)
+			for _, p := range [4][3]float32{p0, p1, p2, p3} {
+				pos = append(pos, p[0], p[1], p[2])
+				norm = append(norm, n[0], n[1], n[2])
+				col = append(col, c[0], c[1], c[2], c[3])
+				for k := 0; k < 3; k++ {
+					if p[k] < minV[k] {
+						minV[k] = p[k]
+					}
+					if p[k] > maxV[k] {
+						maxV[k] = p[k]
+					}
+				}
+			}
+			idx = append(idx, base, base+1, base+2, base, base+2, base+3)
+		}
+		addBox := func(cx, cy, cz, sx, sy, sz float32, cTop, cSide [4]float32) {
+			hx, hy, hz := sx/2, sy/2, sz/2
+			x0, x1 := cx-hx, cx+hx
+			y0, y1 := cy-hy, cy+hy
+			z0, z1 := cz-hz, cz+hz
+			addQuad([3]float32{x0, y1, z1}, [3]float32{x1, y1, z1}, [3]float32{x1, y1, z0}, [3]float32{x0, y1, z0}, [3]float32{0, 1, 0}, cTop)
+			addQuad([3]float32{x0, y0, z0}, [3]float32{x1, y0, z0}, [3]float32{x1, y0, z1}, [3]float32{x0, y0, z1}, [3]float32{0, -1, 0}, cSide)
+			addQuad([3]float32{x0, y0, z1}, [3]float32{x1, y0, z1}, [3]float32{x1, y1, z1}, [3]float32{x0, y1, z1}, [3]float32{0, 0, 1}, cSide)
+			addQuad([3]float32{x1, y0, z0}, [3]float32{x0, y0, z0}, [3]float32{x0, y1, z0}, [3]float32{x1, y1, z0}, [3]float32{0, 0, -1}, cSide)
+			addQuad([3]float32{x1, y0, z1}, [3]float32{x1, y0, z0}, [3]float32{x1, y1, z0}, [3]float32{x1, y1, z1}, [3]float32{1, 0, 0}, cSide)
+			addQuad([3]float32{x0, y0, z0}, [3]float32{x0, y0, z1}, [3]float32{x0, y1, z1}, [3]float32{x0, y1, z0}, [3]float32{-1, 0, 0}, cSide)
+		}
+		courtC := [4]float32{0.12, 0.14, 0.19, 1.0}
+		plinthC := [4]float32{0.22, 0.26, 0.34, 1.0}
+		trimC := [4]float32{0.92, 0.70, 0.22, 1.0}
+		addBox(0, -0.125, 0, 32, 0.25, 32, courtC, [4]float32{0.07, 0.08, 0.12, 1.0})
+		for _, off := range []float32{-8, 0, 8} {
+			addBox(off, 0.55, -10, 1.6, 1.1, 1.6, trimC, plinthC)
+			addBox(off, 0.55, 10, 1.6, 1.1, 1.6, trimC, plinthC)
+		}
+		return encodeRawMeshGLB(pos, norm, col, idx, minV, maxV)
+	default:
+		return buildPlazaGLB(32.0, 0.25, 32.0)
+	}
+}
+
+func encodeRawMeshGLB(pos, norm, col []float32, idx []uint16, minV, maxV [3]float32) []byte {
+	vCount := len(pos) / 3
+	pBytes := make([]byte, len(pos)*4)
+	for i, v := range pos {
+		binary.LittleEndian.PutUint32(pBytes[i*4:], math.Float32bits(v))
+	}
+	nBytes := make([]byte, len(norm)*4)
+	for i, v := range norm {
+		binary.LittleEndian.PutUint32(nBytes[i*4:], math.Float32bits(v))
+	}
+	cBytes := make([]byte, len(col)*4)
+	for i, v := range col {
+		binary.LittleEndian.PutUint32(cBytes[i*4:], math.Float32bits(v))
+	}
+	iBytes := make([]byte, len(idx)*2)
+	for i, id := range idx {
+		binary.LittleEndian.PutUint16(iBytes[i*2:], id)
+	}
+	for len(iBytes)%4 != 0 {
+		iBytes = append(iBytes, 0, 0)
+	}
+	var binBuf []byte
+	pOff := 0
+	binBuf = append(binBuf, pBytes...)
+	nOff := len(binBuf)
+	binBuf = append(binBuf, nBytes...)
+	cOff := len(binBuf)
+	binBuf = append(binBuf, cBytes...)
+	iOff := len(binBuf)
+	binBuf = append(binBuf, iBytes...)
+	gltf := map[string]any{
+		"asset":  map[string]string{"version": "2.0"},
+		"scene":  0,
+		"scenes": []any{map[string]any{"nodes": []int{0}}},
+		"nodes":  []any{map[string]int{"mesh": 0}},
+		"meshes": []any{map[string]any{"primitives": []any{map[string]any{
+			"attributes": map[string]int{"POSITION": 0, "NORMAL": 1, "COLOR_0": 2},
+			"indices":    3,
+		}}}},
+		"buffers": []any{map[string]int{"byteLength": len(binBuf)}},
+		"bufferViews": []any{
+			map[string]int{"buffer": 0, "byteOffset": pOff, "byteLength": len(pBytes), "target": 34962},
+			map[string]int{"buffer": 0, "byteOffset": nOff, "byteLength": len(nBytes), "target": 34962},
+			map[string]int{"buffer": 0, "byteOffset": cOff, "byteLength": len(cBytes), "target": 34962},
+			map[string]int{"buffer": 0, "byteOffset": iOff, "byteLength": len(idx) * 2, "target": 34963},
+		},
+		"accessors": []any{
+			map[string]any{"bufferView": 0, "componentType": 5126, "count": vCount, "type": "VEC3", "min": []float32{minV[0], minV[1], minV[2]}, "max": []float32{maxV[0], maxV[1], maxV[2]}},
+			map[string]any{"bufferView": 1, "componentType": 5126, "count": vCount, "type": "VEC3"},
+			map[string]any{"bufferView": 2, "componentType": 5126, "count": vCount, "type": "VEC4"},
+			map[string]any{"bufferView": 3, "componentType": 5123, "count": len(idx), "type": "SCALAR"},
+		},
+	}
+	jBytes, _ := json.Marshal(gltf)
+	for len(jBytes)%4 != 0 {
+		jBytes = append(jBytes, ' ')
+	}
+	totalLen := uint32(12 + 8 + len(jBytes) + 8 + len(binBuf))
+	out := make([]byte, totalLen)
+	binary.LittleEndian.PutUint32(out[0:4], 0x46546C67)
+	binary.LittleEndian.PutUint32(out[4:8], 2)
+	binary.LittleEndian.PutUint32(out[8:12], totalLen)
+	binary.LittleEndian.PutUint32(out[12:16], uint32(len(jBytes)))
+	binary.LittleEndian.PutUint32(out[16:20], 0x4E4F534A)
+	copy(out[20:20+len(jBytes)], jBytes)
+	bOff := 20 + len(jBytes)
+	binary.LittleEndian.PutUint32(out[bOff:bOff+4], uint32(len(binBuf)))
+	binary.LittleEndian.PutUint32(out[bOff+4:bOff+8], 0x004E4942)
+	copy(out[bOff+8:], binBuf)
+	return out
 }
 
 func buildPlazaGLB(w, h, d float32) []byte {
@@ -1164,6 +1390,7 @@ func (s *RelayServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		PlacementMode: s.placementMode,
 		Online:        len(s.clients),
 		Props:         len(s.props),
+		Portals:       len(s.worldPortals),
 		UptimeSec:     int64(time.Since(s.startedAt).Seconds()),
 	}
 	s.mu.RUnlock()
@@ -2431,8 +2658,8 @@ func (s *RelayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 			cc.lastStateAt = now
 
-			if len(msg.Pos) > 0 && !finiteVec3(msg.Pos) {
-				s.sendError(cc, "ERR_INVALID_POS", "position must be 3 finite floats")
+			if len(msg.Pos) > 0 && (!finiteVec3(msg.Pos) || math.Abs(float64(msg.Pos[0])) > 10000 || math.Abs(float64(msg.Pos[1])) > 10000 || math.Abs(float64(msg.Pos[2])) > 10000) {
+				s.sendError(cc, "ERR_INVALID_POS", "position must be 3 finite floats within bounds")
 				continue
 			}
 			msg.Yaw = sanitizeFiniteFloat(msg.Yaw)
@@ -2526,8 +2753,9 @@ func (s *RelayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			if !isValidHex64(msg.Hash) || msg.PropID == "" || len(msg.PropID) > 64 || !finiteVec3(msg.Pos) {
-				s.sendError(cc, "ERR_INVALID_PROP", "prop requires valid prop_id, 64-char sha256 hash, and 3D pos")
+			if !isValidHex64(msg.Hash) || msg.PropID == "" || len(msg.PropID) > 64 || !finiteVec3(msg.Pos) ||
+				math.Abs(float64(msg.Pos[0])) > 10000 || math.Abs(float64(msg.Pos[1])) > 10000 || math.Abs(float64(msg.Pos[2])) > 10000 {
+				s.sendError(cc, "ERR_INVALID_PROP", "prop requires valid prop_id, 64-char sha256 hash, and bounded 3D pos")
 				continue
 			}
 			msg.Yaw = sanitizeFiniteFloat(msg.Yaw)
@@ -2719,50 +2947,73 @@ func (s *RelayServer) handleAdminCommand(cc *ClientConn, cmd string) {
 		return
 	}
 
-	if cmd == "/setspawn" || strings.HasPrefix(cmd, "/setspawn ") {
-		var newPos []float32
-		if cmd == "/setspawn" {
-			s.mu.RLock()
-			if !cc.hasState {
-				s.mu.RUnlock()
-				s.sendError(cc, "ERR_NO_POS", "move slightly first or pass /setspawn <x> <y> <z>")
-				return
-			}
-			newPos = []float32{cc.pos[0], cc.pos[1], cc.pos[2]}
+	switch {
+	case cmd == "/setspawn" || strings.HasPrefix(cmd, "/setspawn "):
+		s.handleAdminSpawnCmd(cc, cmd)
+	case cmd == "/addportal" || strings.HasPrefix(cmd, "/addportal ") ||
+		cmd == "/delportal" || strings.HasPrefix(cmd, "/delportal ") ||
+		cmd == "/clearportals":
+		s.handleAdminPortalCmd(cc, cmd)
+	case cmd == "/setradio" || strings.HasPrefix(cmd, "/setradio ") || cmd == "/clearradio":
+		s.handleAdminRadioCmd(cc, cmd)
+	case cmd == "/banfeeds" || cmd == "/banfeed" || strings.HasPrefix(cmd, "/banfeed ") ||
+		cmd == "/federatedbans" || strings.HasPrefix(cmd, "/federatedbans "):
+		s.handleAdminBanFeedCmd(cc, cmd)
+	case cmd == "/unban" || strings.HasPrefix(cmd, "/unban "):
+		s.handleAdminUnbanCmd(cc, cmd)
+	case cmd == "/addadmin" || strings.HasPrefix(cmd, "/addadmin "):
+		s.handleAdminAddAdminCmd(cc, cmd)
+	case cmd == "/clearprops":
+		s.handleAdminClearPropsCmd(cc)
+	case strings.HasPrefix(cmd, "/kick ") || strings.HasPrefix(cmd, "/ban "):
+		s.handleAdminKickOrBanCmd(cc, cmd)
+	}
+}
+
+func (s *RelayServer) handleAdminSpawnCmd(cc *ClientConn, cmd string) {
+	var newPos []float32
+	if cmd == "/setspawn" {
+		s.mu.RLock()
+		if !cc.hasState {
 			s.mu.RUnlock()
-		} else {
-			var x, y, z float32
-			if _, err := fmt.Sscanf(strings.TrimPrefix(cmd, "/setspawn "), "%f %f %f", &x, &y, &z); err != nil {
-				s.sendError(cc, "ERR_INVALID_POS", "usage: /setspawn or /setspawn <x> <y> <z>")
-				return
-			}
-			newPos = []float32{x, y, z}
-		}
-		if !finiteVec3(newPos) || math.Abs(float64(newPos[0])) > 10000 || math.Abs(float64(newPos[1])) > 10000 || math.Abs(float64(newPos[2])) > 10000 {
-			s.sendError(cc, "ERR_INVALID_POS", "spawn coordinates out of valid range")
+			s.sendError(cc, "ERR_NO_POS", "move slightly first or pass /setspawn <x> <y> <z>")
 			return
 		}
-
-		s.mu.Lock()
-		err := s.updateWorldSpawnLocked(newPos)
-		s.mu.Unlock()
-		if err != nil {
-			s.sendError(cc, "ERR_SPAWN_SAVE", "failed saving spawn to world.toml: "+err.Error())
+		newPos = []float32{cc.pos[0], cc.pos[1], cc.pos[2]}
+		s.mu.RUnlock()
+	} else {
+		var x, y, z float32
+		if _, err := fmt.Sscanf(strings.TrimPrefix(cmd, "/setspawn "), "%f %f %f", &x, &y, &z); err != nil {
+			s.sendError(cc, "ERR_INVALID_POS", "usage: /setspawn or /setspawn <x> <y> <z>")
 			return
 		}
-
-		s.broadcast("", WireMsg{Type: "SPAWN_UPDATE", Pos: newPos}, false)
-		cc.enqueueJSON(WireMsg{
-			Type:      "CHAT",
-			PubKey:    cc.pubKey,
-			Nick:      "RELAY",
-			Channel:   "whisper",
-			Text:      fmt.Sprintf("Updated world spawn to [%.2f, %.2f, %.2f] in world.toml.", newPos[0], newPos[1], newPos[2]),
-			Timestamp: time.Now().Unix(),
-		}, false)
+		newPos = []float32{x, y, z}
+	}
+	if !finiteVec3(newPos) || math.Abs(float64(newPos[0])) > 10000 || math.Abs(float64(newPos[1])) > 10000 || math.Abs(float64(newPos[2])) > 10000 {
+		s.sendError(cc, "ERR_INVALID_POS", "spawn coordinates out of valid range")
 		return
 	}
 
+	s.mu.Lock()
+	err := s.updateWorldSpawnLocked(newPos)
+	s.mu.Unlock()
+	if err != nil {
+		s.sendError(cc, "ERR_SPAWN_SAVE", "failed saving spawn to world.toml: "+err.Error())
+		return
+	}
+
+	s.broadcast("", WireMsg{Type: "SPAWN_UPDATE", Pos: newPos}, false)
+	cc.enqueueJSON(WireMsg{
+		Type:      "CHAT",
+		PubKey:    cc.pubKey,
+		Nick:      "RELAY",
+		Channel:   "whisper",
+		Text:      fmt.Sprintf("Updated world spawn to [%.2f, %.2f, %.2f] in world.toml.", newPos[0], newPos[1], newPos[2]),
+		Timestamp: time.Now().Unix(),
+	}, false)
+}
+
+func (s *RelayServer) handleAdminPortalCmd(cc *ClientConn, cmd string) {
 	if cmd == "/addportal" || strings.HasPrefix(cmd, "/addportal ") {
 		rawArgs := strings.TrimSpace(strings.TrimPrefix(cmd, "/addportal"))
 		fields := strings.Fields(rawArgs)
@@ -2793,11 +3044,11 @@ func (s *RelayServer) handleAdminCommand(cc *ClientConn, cmd string) {
 		if !strings.Contains(portalURL, "://") {
 			portalURL = "vektorweb://" + portalURL
 		}
+		// Normalize root/host URLs to /world.toml so physical portals fetch a manifest rather than an HTML landing page.
 		if strings.HasPrefix(strings.ToLower(portalURL), "http://") || strings.HasPrefix(strings.ToLower(portalURL), "https://") || strings.HasPrefix(strings.ToLower(portalURL), "vektorweb://") {
-			noScheme := portalURL
-			if idx := strings.Index(noScheme, "://"); idx != -1 {
-				scheme := noScheme[:idx+3]
-				rest := noScheme[idx+3:]
+			if idx := strings.Index(portalURL, "://"); idx != -1 {
+				scheme := portalURL[:idx+3]
+				rest := portalURL[idx+3:]
 				if !strings.Contains(rest, "/") {
 					portalURL = scheme + rest + "/world.toml"
 				} else if strings.HasSuffix(rest, "/") {
@@ -2927,330 +3178,325 @@ func (s *RelayServer) handleAdminCommand(cc *ClientConn, cmd string) {
 			Text:      fmt.Sprintf("Cleared %d portal(s) from world.toml.", count),
 			Timestamp: time.Now().Unix(),
 		}, false)
+	}
+}
+
+func (s *RelayServer) handleAdminRadioCmd(cc *ClientConn, cmd string) {
+	var streamURL, title string
+	if cmd != "/clearradio" {
+		rawArgs := strings.TrimSpace(strings.TrimPrefix(cmd, "/setradio"))
+		fields := strings.Fields(rawArgs)
+		if len(fields) == 0 {
+			s.sendError(cc, "ERR_INVALID_RADIO", "usage: /setradio <http(s)-stream-url> [title...] or /clearradio")
+			return
+		}
+		if !strings.EqualFold(fields[0], "off") && !strings.EqualFold(fields[0], "none") {
+			streamURL = fields[0]
+			lowerU := strings.ToLower(streamURL)
+			if !strings.HasPrefix(lowerU, "http://") && !strings.HasPrefix(lowerU, "https://") {
+				s.sendError(cc, "ERR_INVALID_RADIO", "radio stream_url must start with http:// or https://")
+				return
+			}
+			if len(fields) > 1 {
+				title = sanitizeControlChars(strings.Join(fields[1:], " "), 48)
+			}
+		}
+	}
+
+	s.mu.Lock()
+	err := s.updateWorldAudioLocked(streamURL, title)
+	s.mu.Unlock()
+	if err != nil {
+		s.sendError(cc, "ERR_RADIO_SAVE", "failed saving [audio] to world.toml: "+err.Error())
 		return
 	}
 
-	if cmd == "/setradio" || strings.HasPrefix(cmd, "/setradio ") || cmd == "/clearradio" {
-		var streamURL, title string
-		if cmd != "/clearradio" {
-			rawArgs := strings.TrimSpace(strings.TrimPrefix(cmd, "/setradio"))
-			fields := strings.Fields(rawArgs)
-			if len(fields) == 0 {
-				s.sendError(cc, "ERR_INVALID_RADIO", "usage: /setradio <http(s)-stream-url> [title...] or /clearradio")
-				return
-			}
-			if !strings.EqualFold(fields[0], "off") && !strings.EqualFold(fields[0], "none") {
-				streamURL = fields[0]
-				lowerU := strings.ToLower(streamURL)
-				if !strings.HasPrefix(lowerU, "http://") && !strings.HasPrefix(lowerU, "https://") {
-					s.sendError(cc, "ERR_INVALID_RADIO", "radio stream_url must start with http:// or https://")
-					return
-				}
-				if len(fields) > 1 {
-					title = sanitizeControlChars(strings.Join(fields[1:], " "), 48)
-				}
-			}
-		}
+	s.broadcast("", WireMsg{Type: "RADIO_UPDATE", Data: streamURL, Text: title}, false)
+	statusTxt := "Cleared world radio stream in world.toml."
+	if streamURL != "" {
+		statusTxt = fmt.Sprintf("Set world radio to %s (%s) in world.toml.", streamURL, title)
+	}
+	cc.enqueueJSON(WireMsg{
+		Type:      "CHAT",
+		PubKey:    cc.pubKey,
+		Nick:      "RELAY",
+		Channel:   "whisper",
+		Text:      statusTxt,
+		Timestamp: time.Now().Unix(),
+	}, false)
+}
 
-		s.mu.Lock()
-		err := s.updateWorldAudioLocked(streamURL, title)
-		s.mu.Unlock()
-		if err != nil {
-			s.sendError(cc, "ERR_RADIO_SAVE", "failed saving [audio] to world.toml: "+err.Error())
+func (s *RelayServer) handleAdminBanFeedCmd(cc *ClientConn, cmd string) {
+	if cmd == "/banfeeds" {
+		s.mu.RLock()
+		en := s.federatedBans
+		feeds := append([]string(nil), s.banFeeds...)
+		fedCount := len(s.fedBannedKeys)
+		s.mu.RUnlock()
+		cc.enqueueJSON(WireMsg{
+			Type:      "CHAT",
+			PubKey:    cc.pubKey,
+			Nick:      "RELAY",
+			Channel:   "whisper",
+			Text:      fmt.Sprintf("Federated bans: %v | feeds=%d | active_fed_keys=%d", en, len(feeds), fedCount),
+			Timestamp: time.Now().Unix(),
+		}, false)
+		for i, f := range feeds {
+			cc.enqueueJSON(WireMsg{
+				Type:      "CHAT",
+				PubKey:    cc.pubKey,
+				Nick:      "RELAY",
+				Channel:   "whisper",
+				Text:      fmt.Sprintf("  [%d] %s", i+1, f),
+				Timestamp: time.Now().Unix(),
+			}, false)
+		}
+		return
+	}
+	if cmd == "/federatedbans" || strings.HasPrefix(cmd, "/federatedbans ") {
+		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(cmd, "/federatedbans")))
+		var want bool
+		switch arg {
+		case "on", "true", "1", "optin", "opt-in":
+			want = true
+		case "off", "false", "0", "optout", "opt-out":
+			want = false
+		default:
+			s.sendError(cc, "ERR_INVALID_ARG", "usage: /federatedbans on|off")
 			return
 		}
-
-		s.broadcast("", WireMsg{Type: "RADIO_UPDATE", Data: streamURL, Text: title}, false)
-		statusTxt := "Cleared world radio stream in world.toml."
-		if streamURL != "" {
-			statusTxt = fmt.Sprintf("Set world radio to %s (%s) in world.toml.", streamURL, title)
+		s.mu.Lock()
+		s.federatedBans = want
+		if !want {
+			s.fedBannedKeys = make(map[string]bool)
+		}
+		s.mu.Unlock()
+		if want {
+			go s.syncFederatedBanFeeds(true)
 		}
 		cc.enqueueJSON(WireMsg{
 			Type:      "CHAT",
 			PubKey:    cc.pubKey,
 			Nick:      "RELAY",
 			Channel:   "whisper",
-			Text:      statusTxt,
+			Text:      fmt.Sprintf("Federated bans set to %v.", want),
 			Timestamp: time.Now().Unix(),
 		}, false)
 		return
 	}
-
-	if cmd == "/banfeeds" || cmd == "/banfeed" || strings.HasPrefix(cmd, "/banfeed ") ||
-		cmd == "/federatedbans" || strings.HasPrefix(cmd, "/federatedbans ") {
-		if cmd == "/banfeeds" {
-			s.mu.RLock()
-			en := s.federatedBans
-			feeds := append([]string(nil), s.banFeeds...)
-			fedCount := len(s.fedBannedKeys)
-			s.mu.RUnlock()
-			cc.enqueueJSON(WireMsg{
-				Type:      "CHAT",
-				PubKey:    cc.pubKey,
-				Nick:      "RELAY",
-				Channel:   "whisper",
-				Text:      fmt.Sprintf("Federated bans: %v | feeds=%d | active_fed_keys=%d", en, len(feeds), fedCount),
-				Timestamp: time.Now().Unix(),
-			}, false)
-			for i, f := range feeds {
-				cc.enqueueJSON(WireMsg{
-					Type:      "CHAT",
-					PubKey:    cc.pubKey,
-					Nick:      "RELAY",
-					Channel:   "whisper",
-					Text:      fmt.Sprintf("  [%d] %s", i+1, f),
-					Timestamp: time.Now().Unix(),
-				}, false)
-			}
-			return
-		}
-		if cmd == "/federatedbans" || strings.HasPrefix(cmd, "/federatedbans ") {
-			arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(cmd, "/federatedbans")))
-			var want bool
-			switch arg {
-			case "on", "true", "1", "optin", "opt-in":
-				want = true
-			case "off", "false", "0", "optout", "opt-out":
-				want = false
-			default:
-				s.sendError(cc, "ERR_INVALID_ARG", "usage: /federatedbans on|off")
-				return
-			}
-			s.mu.Lock()
-			s.federatedBans = want
-			if !want {
-				s.fedBannedKeys = make(map[string]bool)
-			}
-			s.mu.Unlock()
-			if want {
-				go s.syncFederatedBanFeeds(true)
-			}
-			cc.enqueueJSON(WireMsg{
-				Type:      "CHAT",
-				PubKey:    cc.pubKey,
-				Nick:      "RELAY",
-				Channel:   "whisper",
-				Text:      fmt.Sprintf("Federated bans set to %v.", want),
-				Timestamp: time.Now().Unix(),
-			}, false)
-			return
-		}
-		parts := strings.Fields(strings.TrimPrefix(cmd, "/banfeed"))
-		if len(parts) < 2 {
-			s.sendError(cc, "ERR_INVALID_ARG", "usage: /banfeed add <url> | del <url|#> | optin | optout")
-			return
-		}
-		sub := strings.ToLower(parts[0])
-		if sub == "optin" || sub == "opt-in" || sub == "optout" || sub == "opt-out" {
-			want := (sub == "optin" || sub == "opt-in")
-			s.mu.Lock()
-			s.federatedBans = want
-			if !want {
-				s.fedBannedKeys = make(map[string]bool)
-			}
-			s.mu.Unlock()
-			if want {
-				go s.syncFederatedBanFeeds(true)
-			}
-			cc.enqueueJSON(WireMsg{
-				Type:      "CHAT",
-				PubKey:    cc.pubKey,
-				Nick:      "RELAY",
-				Channel:   "whisper",
-				Text:      fmt.Sprintf("Federated bans set to %v.", want),
-				Timestamp: time.Now().Unix(),
-			}, false)
-			return
-		}
-		if sub == "add" {
-			u := strings.TrimSpace(parts[1])
-			if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
-				s.sendError(cc, "ERR_INVALID_ARG", "banfeed URL must start with http:// or https://")
-				return
-			}
-			s.mu.Lock()
-			exists := false
-			for _, existing := range s.banFeeds {
-				if strings.EqualFold(existing, u) {
-					exists = true
-					break
-				}
-			}
-			if !exists {
-				s.banFeeds = append(s.banFeeds, u)
-			}
-			s.mu.Unlock()
-			go s.syncFederatedBanFeeds(true)
-			cc.enqueueJSON(WireMsg{
-				Type:      "CHAT",
-				PubKey:    cc.pubKey,
-				Nick:      "RELAY",
-				Channel:   "whisper",
-				Text:      fmt.Sprintf("Subscribed to federated ban feed %s", u),
-				Timestamp: time.Now().Unix(),
-			}, false)
-			return
-		}
-		if sub == "del" {
-			q := strings.TrimSpace(parts[1])
-			s.mu.Lock()
-			var kept []string
-			removed := ""
-			idxNum := -1
-			if n, err := fmt.Sscanf(q, "%d", &idxNum); n == 1 && err == nil && idxNum >= 1 && idxNum <= len(s.banFeeds) {
-				for i, f := range s.banFeeds {
-					if i == idxNum-1 {
-						removed = f
-						continue
-					}
-					kept = append(kept, f)
-				}
-			} else {
-				for _, f := range s.banFeeds {
-					if removed == "" && strings.Contains(strings.ToLower(f), strings.ToLower(q)) {
-						removed = f
-						continue
-					}
-					kept = append(kept, f)
-				}
-			}
-			if removed != "" {
-				s.banFeeds = kept
-			}
-			s.mu.Unlock()
-			if removed == "" {
-				s.sendError(cc, "ERR_NOT_FOUND", "no ban feed matching "+q)
-				return
-			}
-			go s.syncFederatedBanFeeds(true)
-			cc.enqueueJSON(WireMsg{
-				Type:      "CHAT",
-				PubKey:    cc.pubKey,
-				Nick:      "RELAY",
-				Channel:   "whisper",
-				Text:      fmt.Sprintf("Unsubscribed from ban feed %s", removed),
-				Timestamp: time.Now().Unix(),
-			}, false)
-			return
-		}
+	parts := strings.Fields(strings.TrimPrefix(cmd, "/banfeed"))
+	if len(parts) < 2 {
 		s.sendError(cc, "ERR_INVALID_ARG", "usage: /banfeed add <url> | del <url|#> | optin | optout")
 		return
 	}
-
-	if cmd == "/unban" || strings.HasPrefix(cmd, "/unban ") {
-		tok := strings.TrimSpace(strings.TrimPrefix(cmd, "/unban"))
-		if tok == "" {
-			s.sendError(cc, "ERR_INVALID_ARG", "usage: /unban <64-char-pubkey | ip | hwid>")
-			return
-		}
+	sub := strings.ToLower(parts[0])
+	if sub == "optin" || sub == "opt-in" || sub == "optout" || sub == "opt-out" {
+		want := (sub == "optin" || sub == "opt-in")
 		s.mu.Lock()
-		removed := s.removeBanTokenLocked(tok)
+		s.federatedBans = want
+		if !want {
+			s.fedBannedKeys = make(map[string]bool)
+		}
 		s.mu.Unlock()
-		if removed == 0 {
-			s.sendError(cc, "ERR_NOT_FOUND", "no matching ban entry found for "+tok)
-			return
+		if want {
+			go s.syncFederatedBanFeeds(true)
 		}
 		cc.enqueueJSON(WireMsg{
 			Type:      "CHAT",
 			PubKey:    cc.pubKey,
 			Nick:      "RELAY",
 			Channel:   "whisper",
-			Text:      fmt.Sprintf("Unbanned %q (%d entry/entries removed).", tok, removed),
+			Text:      fmt.Sprintf("Federated bans set to %v.", want),
 			Timestamp: time.Now().Unix(),
 		}, false)
 		return
 	}
-
-	if cmd == "/addadmin" || strings.HasPrefix(cmd, "/addadmin ") {
-		q := strings.TrimSpace(strings.TrimPrefix(cmd, "/addadmin"))
-		if q == "" {
-			s.sendError(cc, "ERR_INVALID_ARG", "usage: /addadmin <nick | 64-char-pubkey>")
+	if sub == "add" {
+		u := strings.TrimSpace(parts[1])
+		if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+			s.sendError(cc, "ERR_INVALID_ARG", "banfeed URL must start with http:// or https://")
 			return
 		}
-		qLower := strings.ToLower(q)
 		s.mu.Lock()
-		var targetConn *ClientConn
-		targetPub := ""
-		if isValidHex64(qLower) {
-			targetPub = qLower
-			for pub, peer := range s.clients {
-				if strings.EqualFold(pub, qLower) {
-					targetConn = peer
-					break
+		exists := false
+		for _, existing := range s.banFeeds {
+			if strings.EqualFold(existing, u) {
+				exists = true
+				break
+			}
+		}
+		if !exists {
+			s.banFeeds = append(s.banFeeds, u)
+		}
+		s.mu.Unlock()
+		go s.syncFederatedBanFeeds(true)
+		cc.enqueueJSON(WireMsg{
+			Type:      "CHAT",
+			PubKey:    cc.pubKey,
+			Nick:      "RELAY",
+			Channel:   "whisper",
+			Text:      fmt.Sprintf("Subscribed to federated ban feed %s", u),
+			Timestamp: time.Now().Unix(),
+		}, false)
+		return
+	}
+	if sub == "del" {
+		q := strings.TrimSpace(parts[1])
+		s.mu.Lock()
+		var kept []string
+		removed := ""
+		idxNum := -1
+		if n, err := fmt.Sscanf(q, "%d", &idxNum); n == 1 && err == nil && idxNum >= 1 && idxNum <= len(s.banFeeds) {
+			for i, f := range s.banFeeds {
+				if i == idxNum-1 {
+					removed = f
+					continue
 				}
+				kept = append(kept, f)
 			}
 		} else {
-			for pub, peer := range s.clients {
-				shortPub := strings.ToLower(pub)
-				if len(shortPub) > 6 {
-					shortPub = shortPub[:6]
+			for _, f := range s.banFeeds {
+				if removed == "" && strings.Contains(strings.ToLower(f), strings.ToLower(q)) {
+					removed = f
+					continue
 				}
-				peerTag := strings.ToLower(peer.nick) + "#" + shortPub
-				if strings.HasPrefix(strings.ToLower(pub), qLower) || strings.EqualFold(peer.nick, q) || peerTag == qLower {
-					targetConn = peer
-					targetPub = strings.ToLower(pub)
-					break
-				}
+				kept = append(kept, f)
 			}
 		}
-		if !isValidHex64(targetPub) {
-			s.mu.Unlock()
-			s.sendError(cc, "ERR_NOT_FOUND", "no matching online player or valid 64-char pubkey for "+q)
-			return
+		if removed != "" {
+			s.banFeeds = kept
 		}
-		err := s.addAdminKeyLocked(targetPub)
 		s.mu.Unlock()
-		if err != nil {
-			s.sendError(cc, "ERR_ADMIN_SAVE", "failed saving admin to world.toml: "+err.Error())
+		if removed == "" {
+			s.sendError(cc, "ERR_NOT_FOUND", "no ban feed matching "+q)
 			return
 		}
-		label := targetPub[:12] + "..."
-		if targetConn != nil {
-			label = fmt.Sprintf("%s (%s...)", targetConn.nick, targetPub[:12])
-			targetConn.enqueueJSON(WireMsg{
-				Type:      "CHAT",
-				Nick:      "RELAY",
-				Channel:   "whisper",
-				Text:      "You were promoted to world admin by " + cc.nick + "!",
-				Timestamp: time.Now().Unix(),
-			}, false)
-		}
+		go s.syncFederatedBanFeeds(true)
 		cc.enqueueJSON(WireMsg{
 			Type:      "CHAT",
 			PubKey:    cc.pubKey,
 			Nick:      "RELAY",
 			Channel:   "whisper",
-			Text:      "Promoted " + label + " to world admin in world.toml.",
+			Text:      fmt.Sprintf("Unsubscribed from ban feed %s", removed),
 			Timestamp: time.Now().Unix(),
 		}, false)
 		return
 	}
+	s.sendError(cc, "ERR_INVALID_ARG", "usage: /banfeed add <url> | del <url|#> | optin | optout")
+}
 
-	if cmd == "/clearprops" {
-		s.mu.Lock()
-		ids := make([]string, 0, len(s.props))
-		for id := range s.props {
-			ids = append(ids, id)
+func (s *RelayServer) handleAdminUnbanCmd(cc *ClientConn, cmd string) {
+	tok := strings.TrimSpace(strings.TrimPrefix(cmd, "/unban"))
+	if tok == "" {
+		s.sendError(cc, "ERR_INVALID_ARG", "usage: /unban <64-char-pubkey | ip | hwid>")
+		return
+	}
+	s.mu.Lock()
+	removed := s.removeBanTokenLocked(tok)
+	s.mu.Unlock()
+	if removed == 0 {
+		s.sendError(cc, "ERR_NOT_FOUND", "no matching ban entry found for "+tok)
+		return
+	}
+	cc.enqueueJSON(WireMsg{
+		Type:      "CHAT",
+		PubKey:    cc.pubKey,
+		Nick:      "RELAY",
+		Channel:   "whisper",
+		Text:      fmt.Sprintf("Unbanned %q (%d entry/entries removed).", tok, removed),
+		Timestamp: time.Now().Unix(),
+	}, false)
+}
+
+func (s *RelayServer) handleAdminAddAdminCmd(cc *ClientConn, cmd string) {
+	q := strings.TrimSpace(strings.TrimPrefix(cmd, "/addadmin"))
+	if q == "" {
+		s.sendError(cc, "ERR_INVALID_ARG", "usage: /addadmin <nick | 64-char-pubkey>")
+		return
+	}
+	qLower := strings.ToLower(q)
+	s.mu.Lock()
+	var targetConn *ClientConn
+	targetPub := ""
+	if isValidHex64(qLower) {
+		targetPub = qLower
+		for pub, peer := range s.clients {
+			if strings.EqualFold(pub, qLower) {
+				targetConn = peer
+				break
+			}
 		}
-		s.props = make(map[string]WireMsg)
-		s.savePersistentPropsLocked()
-		s.gcUnusedCachedPropsLocked()
+	} else {
+		for pub, peer := range s.clients {
+			shortPub := strings.ToLower(pub)
+			if len(shortPub) > 6 {
+				shortPub = shortPub[:6]
+			}
+			peerTag := strings.ToLower(peer.nick) + "#" + shortPub
+			if strings.HasPrefix(strings.ToLower(pub), qLower) || strings.EqualFold(peer.nick, q) || peerTag == qLower {
+				targetConn = peer
+				targetPub = strings.ToLower(pub)
+				break
+			}
+		}
+	}
+	if !isValidHex64(targetPub) {
 		s.mu.Unlock()
-
-		for _, id := range ids {
-			s.broadcast("", WireMsg{Type: "PROP_REMOVE", PropID: id}, false)
-		}
-		cc.enqueueJSON(WireMsg{
+		s.sendError(cc, "ERR_NOT_FOUND", "no matching online player or valid 64-char pubkey for "+q)
+		return
+	}
+	err := s.addAdminKeyLocked(targetPub)
+	s.mu.Unlock()
+	if err != nil {
+		s.sendError(cc, "ERR_ADMIN_SAVE", "failed saving admin to world.toml: "+err.Error())
+		return
+	}
+	label := targetPub[:12] + "..."
+	if targetConn != nil {
+		label = fmt.Sprintf("%s (%s...)", targetConn.nick, targetPub[:12])
+		targetConn.enqueueJSON(WireMsg{
 			Type:      "CHAT",
-			PubKey:    cc.pubKey,
 			Nick:      "RELAY",
 			Channel:   "whisper",
-			Text:      fmt.Sprintf("Cleared %d props from world.", len(ids)),
+			Text:      "You were promoted to world admin by " + cc.nick + "!",
 			Timestamp: time.Now().Unix(),
 		}, false)
-		return
 	}
+	cc.enqueueJSON(WireMsg{
+		Type:      "CHAT",
+		PubKey:    cc.pubKey,
+		Nick:      "RELAY",
+		Channel:   "whisper",
+		Text:      "Promoted " + label + " to world admin in world.toml.",
+		Timestamp: time.Now().Unix(),
+	}, false)
+}
 
+func (s *RelayServer) handleAdminClearPropsCmd(cc *ClientConn) {
+	s.mu.Lock()
+	ids := make([]string, 0, len(s.props))
+	for id := range s.props {
+		ids = append(ids, id)
+	}
+	s.props = make(map[string]WireMsg)
+	s.savePersistentPropsLocked()
+	s.gcUnusedCachedPropsLocked()
+	s.mu.Unlock()
+
+	for _, id := range ids {
+		s.broadcast("", WireMsg{Type: "PROP_REMOVE", PropID: id}, false)
+	}
+	cc.enqueueJSON(WireMsg{
+		Type:      "CHAT",
+		PubKey:    cc.pubKey,
+		Nick:      "RELAY",
+		Channel:   "whisper",
+		Text:      fmt.Sprintf("Cleared %d props from world.", len(ids)),
+		Timestamp: time.Now().Unix(),
+	}, false)
+}
+
+func (s *RelayServer) handleAdminKickOrBanCmd(cc *ClientConn, cmd string) {
 	isBan := strings.HasPrefix(cmd, "/ban ")
 	query := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(cmd, "/ban "), "/kick "))
 	if query == "" {
