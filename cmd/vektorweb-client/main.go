@@ -109,18 +109,149 @@ type OutfitPreset struct {
 	AvatarName string `toml:"avatar_name"`
 }
 
+type UITheme struct {
+	Name       string `toml:"name"`
+	PanelHex   string `toml:"panel_rgba"`
+	AccentHex  string `toml:"accent_rgba"`
+	BorderHex  string `toml:"border_rgba"`
+	TextHex    string `toml:"text_rgba"`
+	MutedHex   string `toml:"muted_rgba"`
+	BgClearHex string `toml:"bg_clear_rgba"`
+	PanelCol   rl.Color
+	AccentCol  rl.Color
+	BorderCol  rl.Color
+	TextCol    rl.Color
+	MutedCol   rl.Color
+	BgClearCol rl.Color
+}
+
+func parseHexRGBA(s string, fallback rl.Color) rl.Color {
+	clean := strings.TrimSpace(strings.TrimPrefix(s, "#"))
+	if len(clean) == 6 {
+		clean += "FF"
+	}
+	if len(clean) != 8 {
+		return fallback
+	}
+	b, err := hex.DecodeString(clean)
+	if err != nil || len(b) != 4 {
+		return fallback
+	}
+	return rl.NewColor(b[0], b[1], b[2], b[3])
+}
+
+func presetUITheme(name string) UITheme {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "amber", "retro":
+		return UITheme{
+			Name:       "amber",
+			PanelHex:   "18130BFA",
+			AccentHex:  "F59E0BFF",
+			BorderHex:  "78561EC8",
+			TextHex:    "FDE68AFF",
+			MutedHex:   "B49A67FF",
+			BgClearHex: "120E08FF",
+			PanelCol:   rl.NewColor(24, 19, 11, 250),
+			AccentCol:  rl.NewColor(245, 158, 11, 255),
+			BorderCol:  rl.NewColor(120, 86, 30, 200),
+			TextCol:    rl.NewColor(253, 230, 138, 255),
+			MutedCol:   rl.NewColor(180, 154, 103, 255),
+			BgClearCol: rl.NewColor(18, 14, 8, 255),
+		}
+	case "phosphor", "crt":
+		return UITheme{
+			Name:       "phosphor",
+			PanelHex:   "0A1710FA",
+			AccentHex:  "22C55EFF",
+			BorderHex:  "1A5C34C8",
+			TextHex:    "86EFACFF",
+			MutedHex:   "4D8B64FF",
+			BgClearHex: "06100BFF",
+			PanelCol:   rl.NewColor(10, 23, 16, 250),
+			AccentCol:  rl.NewColor(34, 197, 94, 255),
+			BorderCol:  rl.NewColor(26, 92, 52, 200),
+			TextCol:    rl.NewColor(134, 239, 172, 255),
+			MutedCol:   rl.NewColor(77, 139, 100, 255),
+			BgClearCol: rl.NewColor(6, 16, 11, 255),
+		}
+	case "nextstep", "slate":
+		return UITheme{
+			Name:       "nextstep",
+			PanelHex:   "1E242EFA",
+			AccentHex:  "94A3B8FF",
+			BorderHex:  "475569C8",
+			TextHex:    "F1F5F9FF",
+			MutedHex:   "94A3B8FF",
+			BgClearHex: "141820FF",
+			PanelCol:   rl.NewColor(30, 36, 46, 250),
+			AccentCol:  rl.NewColor(148, 163, 184, 255),
+			BorderCol:  rl.NewColor(71, 85, 105, 200),
+			TextCol:    rl.NewColor(241, 245, 249, 255),
+			MutedCol:   rl.NewColor(148, 163, 184, 255),
+			BgClearCol: rl.NewColor(20, 24, 32, 255),
+		}
+	default: // "midnight"
+		return UITheme{
+			Name:       "midnight",
+			PanelHex:   "0D111BFA",
+			AccentHex:  "38BDF8FF",
+			BorderHex:  "42567AC8",
+			TextHex:    "F8FAFCFF",
+			MutedHex:   "94A3B8FF",
+			BgClearHex: "0B0E15FF",
+			PanelCol:   rl.NewColor(13, 17, 27, 250),
+			AccentCol:  rl.NewColor(56, 189, 248, 255),
+			BorderCol:  rl.NewColor(66, 86, 122, 200),
+			TextCol:    rl.NewColor(248, 250, 252, 255),
+			MutedCol:   rl.NewColor(148, 163, 184, 255),
+			BgClearCol: rl.NewColor(11, 14, 21, 255),
+		}
+	}
+}
+
+func loadOrInitUITheme(path string, presetName string) UITheme {
+	base := presetUITheme(presetName)
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		var sb strings.Builder
+		fmt.Fprintf(&sb, "# Custom VektorWeb Client Theme (RGBA hex: RRGGBBAA)\nname = %q\npanel_rgba = %q\naccent_rgba = %q\nborder_rgba = %q\ntext_rgba = %q\nmuted_rgba = %q\nbg_clear_rgba = %q\n",
+			base.Name, base.PanelHex, base.AccentHex, base.BorderHex, base.TextHex, base.MutedHex, base.BgClearHex)
+		_ = os.WriteFile(path, []byte(sb.String()), 0644)
+		return base
+	}
+	if err == nil {
+		var parsed UITheme
+		if _, dErr := toml.Decode(string(raw), &parsed); dErr == nil {
+			if parsed.Name != "" {
+				base.Name = sanitizeDisplayText(parsed.Name, 24)
+			}
+			base.PanelCol = parseHexRGBA(parsed.PanelHex, base.PanelCol)
+			base.AccentCol = parseHexRGBA(parsed.AccentHex, base.AccentCol)
+			base.BorderCol = parseHexRGBA(parsed.BorderHex, base.BorderCol)
+			base.TextCol = parseHexRGBA(parsed.TextHex, base.TextCol)
+			base.MutedCol = parseHexRGBA(parsed.MutedHex, base.MutedCol)
+			base.BgClearCol = parseHexRGBA(parsed.BgClearHex, base.BgClearCol)
+		}
+	}
+	return base
+}
+
 type ClientSettings struct {
 	Nick         string                  `toml:"nick"`
 	AvatarHash   string                  `toml:"avatar_hash"`
 	AvatarScale  float32                 `toml:"avatar_scale"`
 	LastWorld    string                  `toml:"last_world"`
+	Theme        string                  `toml:"theme"`
 	FOV          float32                 `toml:"fov"`
 	MouseSens    float32                 `toml:"mouse_sens"`
 	VoiceVolume  float32                 `toml:"voice_volume"`
 	AmbientVol   float32                 `toml:"ambient_volume"`
+	RadarZoom    float32                 `toml:"radar_zoom"`
 	ShowRadar    bool                    `toml:"show_radar"`
 	ShowTags     bool                    `toml:"show_tags"`
 	ShowCross    bool                    `toml:"show_crosshair"`
+	ShowChat     bool                    `toml:"show_chat"`
+	ShowHints    bool                    `toml:"show_hints"`
 	EnableFog    bool                    `toml:"enable_fog"`
 	ShowWaypoint bool                    `toml:"show_waypoint"`
 	Outfits      map[string]OutfitPreset `toml:"outfits"`
@@ -129,13 +260,17 @@ type ClientSettings struct {
 func defaultClientSettings() ClientSettings {
 	return ClientSettings{
 		AvatarScale:  1.0,
+		Theme:        "midnight",
 		FOV:          72.0,
 		MouseSens:    0.0025,
 		VoiceVolume:  1.0,
 		AmbientVol:   0.65,
+		RadarZoom:    1.5,
 		ShowRadar:    true,
 		ShowTags:     true,
 		ShowCross:    true,
+		ShowChat:     true,
+		ShowHints:    true,
 		EnableFog:    true,
 		ShowWaypoint: true,
 		Outfits:      make(map[string]OutfitPreset),
@@ -162,6 +297,12 @@ func loadClientSettings(path string) ClientSettings {
 	if cfg.AmbientVol < 0 || cfg.AmbientVol > 1.0 {
 		cfg.AmbientVol = 0.65
 	}
+	if cfg.RadarZoom < 0.5 || cfg.RadarZoom > 4.0 {
+		cfg.RadarZoom = 1.5
+	}
+	if strings.TrimSpace(cfg.Theme) == "" {
+		cfg.Theme = "midnight"
+	}
 	if cfg.Outfits == nil {
 		cfg.Outfits = make(map[string]OutfitPreset)
 	}
@@ -174,13 +315,17 @@ func saveClientSettings(path string, cfg ClientSettings) {
 	fmt.Fprintf(&sb, "avatar_hash = %q\n", cfg.AvatarHash)
 	fmt.Fprintf(&sb, "avatar_scale = %.2f\n", cfg.AvatarScale)
 	fmt.Fprintf(&sb, "last_world = %q\n", cfg.LastWorld)
+	fmt.Fprintf(&sb, "theme = %q\n", cfg.Theme)
 	fmt.Fprintf(&sb, "fov = %.1f\n", cfg.FOV)
 	fmt.Fprintf(&sb, "mouse_sens = %.4f\n", cfg.MouseSens)
 	fmt.Fprintf(&sb, "voice_volume = %.2f\n", cfg.VoiceVolume)
 	fmt.Fprintf(&sb, "ambient_volume = %.2f\n", cfg.AmbientVol)
+	fmt.Fprintf(&sb, "radar_zoom = %.2f\n", cfg.RadarZoom)
 	fmt.Fprintf(&sb, "show_radar = %v\n", cfg.ShowRadar)
 	fmt.Fprintf(&sb, "show_tags = %v\n", cfg.ShowTags)
 	fmt.Fprintf(&sb, "show_crosshair = %v\n", cfg.ShowCross)
+	fmt.Fprintf(&sb, "show_chat = %v\n", cfg.ShowChat)
+	fmt.Fprintf(&sb, "show_hints = %v\n", cfg.ShowHints)
 	fmt.Fprintf(&sb, "enable_fog = %v\n", cfg.EnableFog)
 	fmt.Fprintf(&sb, "show_waypoint = %v\n", cfg.ShowWaypoint)
 	if len(cfg.Outfits) > 0 {
@@ -549,9 +694,12 @@ type NetState struct {
 	readyModels      []string
 	invDirty         bool
 	chatLog          []ChatEntry
-	nick             string
-	muted            bool
-	blockedPeers     map[string]bool
+	nick                string
+	muted               bool
+	blockedPeers        map[string]bool
+	friends             map[string]string
+	lastWhisperFromPub  string
+	lastWhisperFromNick string
 	localPub         string
 	localPos         rl.Vector3
 	localAvHash      string
@@ -740,6 +888,91 @@ func finiteVec3(p []float32) bool {
 		}
 	}
 	return true
+}
+
+func loadFriendsTOML(path string) map[string]string {
+	out := make(map[string]string)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return out
+	}
+	var parsed struct {
+		Friends []struct {
+			PubKey string `toml:"pubkey"`
+			Alias  string `toml:"alias"`
+		} `toml:"friends"`
+	}
+	if _, err := toml.Decode(string(b), &parsed); err == nil {
+		for _, f := range parsed.Friends {
+			pk := strings.ToLower(strings.TrimSpace(f.PubKey))
+			if isValidHex64(pk) {
+				al := sanitizeDisplayText(strings.TrimSpace(f.Alias), 24)
+				if al == "" {
+					al = pk[:8]
+				}
+				out[pk] = al
+			}
+		}
+	}
+	return out
+}
+
+func saveFriendsTOML(path string, friends map[string]string) {
+	keys := make([]string, 0, len(friends))
+	for k := range friends {
+		if isValidHex64(k) {
+			keys = append(keys, k)
+		}
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&sb, "[[friends]]\npubkey = %q\nalias = %q\n\n", k, friends[k])
+	}
+	_ = os.WriteFile(path, []byte(sb.String()), 0644)
+}
+
+var chatShortcodes = []struct {
+	code string
+	sym  string
+}{
+	{":wave:", "(•‿•)/"},
+	{":shrug:", `¯\_(ツ)_/¯`},
+	{":gg:", "✓ GG"},
+	{":smile:", "(•‿•)"},
+	{":grin:", "(≧◡≦)"},
+	{":wink:", "(^_-)"},
+	{":heart:", "♥"},
+	{":star:", "★"},
+	{":fire:", "⚡"},
+	{":note:", "♪"},
+	{":ok:", "✓"},
+	{":no:", "✗"},
+	{":up:", "▲"},
+	{":diamond:", "◆"},
+	{":flex:", "(ง'̀-'́)ง"},
+}
+
+func expandChatShortcodes(text string) string {
+	out := text
+	for _, sc := range chatShortcodes {
+		out = strings.ReplaceAll(out, sc.code, sc.sym)
+	}
+	return out
+}
+
+func resolveReactionSymbol(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "★"
+	}
+	low := strings.ToLower(trimmed)
+	for _, sc := range chatShortcodes {
+		if sc.code == low || strings.Trim(sc.code, ":") == low {
+			return sc.sym
+		}
+	}
+	return sanitizeDisplayText(trimmed, 16)
 }
 
 func formatPeerTag(nick, pubKey string) string {
@@ -1720,9 +1953,12 @@ func main() {
 		runtime.GOOS, runtime.GOARCH, runtime.Version(), baseDir, verboseLog.Load())
 
 	settingsPath := filepath.Join(baseDir, "settings.toml")
+	themePath := filepath.Join(baseDir, "theme.toml")
 	_, settingsStatErr := os.Stat(settingsPath)
 	isFirstRun := os.IsNotExist(settingsStatErr)
 	cfg := loadClientSettings(settingsPath)
+	activeTheme := loadOrInitUITheme(themePath, cfg.Theme)
+	setCurrentTheme(activeTheme)
 	if isFirstRun {
 		saveClientSettings(settingsPath, cfg)
 	}
@@ -1905,6 +2141,7 @@ func main() {
 		assemblies:       make(map[string]*AssetAssembler),
 		nick:             nick,
 		blockedPeers:     make(map[string]bool),
+		friends:          loadFriendsTOML(filepath.Join(baseDir, "friends.toml")),
 		localPub:         kp.PubHex(),
 		localAvHash:      localAvHash,
 		localAvBytes:     localAvBytes,
@@ -2207,8 +2444,12 @@ func main() {
 	dirStatuses := make(map[string]PortalStatusInfo)
 	refreshPortalStatuses := func(dir WorldDirectory) {
 		// Discover live announced worlds from active world's /directory.json if available
-		if activeWorld != nil && activeWorld.URL != "" && activeWorld.URL != "local://sandbox" {
-			if u, err := url.Parse(normalizeWorldURL(activeWorld.URL)); err == nil {
+		curWorldURL := ""
+		if activeWorld != nil {
+			curWorldURL = activeWorld.URL
+		}
+		if curWorldURL != "" && curWorldURL != "local://sandbox" {
+			if u, err := url.Parse(normalizeWorldURL(curWorldURL)); err == nil {
 				u.Path = "/directory.json"
 				u.RawQuery = ""
 				go func(dirEndpoint string) {
@@ -3956,7 +4197,7 @@ func main() {
 		var screenLabels []screenLabel
 
 		rl.BeginDrawing()
-		rl.ClearBackground(rl.NewColor(11, 14, 21, 255))
+		rl.ClearBackground(activeTheme.BgClearCol)
 
 		rl.BeginMode3D(cam)
 		rl.DrawGrid(32, 1.0)
@@ -4166,9 +4407,13 @@ func main() {
 				if dist > 0.5 && dist < 45.0 && rl.Vector3DotProduct(lookVec, toPeer) > 0 {
 					tagWorld := rl.NewVector3(peer.Pos.X, peer.Pos.Y+0.65, peer.Pos.Z)
 					sp := rl.GetWorldToScreen(tagWorld, cam)
+					pLabel := formatPeerTag(peer.Nick, peer.PubKey)
+					if _, isFr := netState.friends[strings.ToLower(peer.PubKey)]; isFr {
+						pLabel = "[FRIEND] " + pLabel
+					}
 					screenLabels = append(screenLabels, screenLabel{
 						screenPos: sp,
-						label:     formatPeerTag(peer.Nick, peer.PubKey),
+						label:     pLabel,
 						speaking:  speaking,
 					})
 				}
@@ -4349,7 +4594,7 @@ func main() {
 		}
 
 		if cfg.ShowRadar {
-			drawMiniRadar(sw-84, 112, 64, cam, lookVec, netState, activeWorld.Manifest.Portals)
+			drawMiniRadar(sw-84, 112, 64, cam, lookVec, netState, activeWorld.Manifest.Portals, cfg.RadarZoom)
 		}
 
 		// Active P2P .glb download progress bar(s) below radar
@@ -4413,7 +4658,7 @@ func main() {
 			wrappedLines = wrappedLines[len(wrappedLines)-maxVisLines:]
 		}
 
-		if len(wrappedLines) > 0 || chatActive {
+		if cfg.ShowChat && (len(wrappedLines) > 0 || chatActive) {
 			headerH := int32(0)
 			if chatActive {
 				headerH = 22
@@ -4468,10 +4713,10 @@ func main() {
 			rl.BeginScissorMode(chatX+6, inputY+2, chatBoxW-12, inputH-4)
 			drawUIText(renderedInput, chatX+10, inputY+6, 17, rl.NewColor(165, 243, 252, 255))
 			rl.EndScissorMode()
-		} else {
-			hintTxt := "[I] Inventory  •  [C] 3rd-Person  •  [F] Walk/Fly  •  [R] Spawn  •  [T] Chat  •  [V] Voice  •  [Tab] Worlds  •  [F1] Help  •  [F2] Settings"
+		} else if cfg.ShowHints {
+			hintTxt := "[I] Inventory | [C] 3rd-Person | [F] Walk/Fly | [R] Spawn | [T] Chat | [V] Voice | [Tab] Worlds | [F1] Help | [F2] Settings"
 			if uiTextWidth(hintTxt, 14) > sw-36 {
-				hintTxt = "[I] Inv  •  [C] 3P  •  [F] Walk/Fly  •  [T] Chat  •  [V] Voice  •  [Tab] Worlds  •  [F1] Help  •  [F2] Settings"
+				hintTxt = "[I] Inv | [C] 3P | [F] Walk/Fly | [T] Chat | [V] Voice | [Tab] Worlds | [F1] Help | [F2] Settings"
 			}
 			dockW := uiTextWidth(hintTxt, 14) + 22
 			dockRec := rl.NewRectangle(12, float32(sh-34), float32(dockW), 24)
@@ -4708,7 +4953,13 @@ func main() {
 						tag = " [BLOCKED]"
 					}
 					dist := rl.Vector3Distance(cam.Position, p.Pos)
-					drawUIText(fmt.Sprintf("%s%s (%s...) — %.1fm%s", prefix, formatPeerTag(p.Nick, p.PubKey), p.PubKey[:12], dist, tag), mx+24, my+int32(60+i*30), 17, col)
+					frTag := ""
+					netState.mu.RLock()
+					if al, isFr := netState.friends[strings.ToLower(p.PubKey)]; isFr {
+						frTag = " [FRIEND:" + al + "]"
+					}
+					netState.mu.RUnlock()
+					drawUIText(fmt.Sprintf("%s%s (%s...) — %.1fm%s%s", prefix, formatPeerTag(p.Nick, p.PubKey), p.PubKey[:12], dist, frTag, tag), mx+24, my+int32(60+i*30), 17, col)
 				}
 			}
 			drawUIText("[Up/Down] Select | [Enter] Teleport To | [B] Block/Mute | [F3 / Esc] Close", mx+24, my+mh-34, 15, rl.Gray)
@@ -4866,9 +5117,25 @@ func main() {
 }
 
 var (
-	uiFont    rl.Font
-	hasUIFont bool
+	uiFont         rl.Font
+	hasUIFont      bool
+	themeMu        sync.RWMutex
+	currentTheme   UITheme
+	hasActiveTheme bool
 )
+
+func getCurrentTheme() (UITheme, bool) {
+	themeMu.RLock()
+	defer themeMu.RUnlock()
+	return currentTheme, hasActiveTheme
+}
+
+func setCurrentTheme(th UITheme) {
+	themeMu.Lock()
+	defer themeMu.Unlock()
+	currentTheme = th
+	hasActiveTheme = true
+}
 
 func loadBestUIFont(baseDir string) (rl.Font, bool) {
 	candidates := []string{
@@ -4892,9 +5159,26 @@ func loadBestUIFont(baseDir string) (rl.Font, bool) {
 		"C:\\Windows\\Fonts\\segoeui.ttf",
 		"C:\\Windows\\Fonts\\consola.ttf",
 	}
+	cpSet := make(map[int32]bool)
+	for cp := int32(32); cp <= 543; cp++ {
+		cpSet[cp] = true
+	}
+	for _, sc := range chatShortcodes {
+		for _, r := range sc.sym {
+			if r >= 32 {
+				cpSet[int32(r)] = true
+			}
+		}
+	}
+	codepoints := make([]int32, 0, len(cpSet))
+	for cp := range cpSet {
+		codepoints = append(codepoints, cp)
+	}
+	sort.Slice(codepoints, func(i, j int) bool { return codepoints[i] < codepoints[j] })
+
 	for _, p := range candidates {
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			f := rl.LoadFontEx(p, 32, nil, 512)
+			f := rl.LoadFontEx(p, 32, codepoints, int32(len(codepoints)))
 			if f.BaseSize > 0 && f.Texture.ID > 0 {
 				rl.SetTextureFilter(f.Texture, rl.FilterBilinear)
 				return f, true
@@ -4930,9 +5214,19 @@ func drawGlassPanel(x, y, w, h int32, accent rl.Color, bgAlpha uint8) {
 	shadowRec := rl.NewRectangle(float32(x+3), float32(y+5), float32(w), float32(h))
 	rl.DrawRectangleRounded(shadowRec, 0.035, 10, rl.NewColor(3, 5, 10, 130))
 
+	panelCol := rl.NewColor(13, 17, 27, bgAlpha)
+	borderCol := rl.NewColor(66, 86, 122, 220)
+	if th, ok := getCurrentTheme(); ok {
+		panelCol = rl.NewColor(th.PanelCol.R, th.PanelCol.G, th.PanelCol.B, bgAlpha)
+		borderCol = th.BorderCol
+		if accent.R == 0 && accent.G == 0 && accent.B == 0 && accent.A == 0 {
+			accent = th.AccentCol
+		}
+	}
+
 	rec := rl.NewRectangle(float32(x), float32(y), float32(w), float32(h))
-	rl.DrawRectangleRounded(rec, 0.035, 10, rl.NewColor(13, 17, 27, bgAlpha))
-	rl.DrawRectangleRoundedLinesEx(rec, 0.035, 10, 1.25, rl.NewColor(66, 86, 122, 220))
+	rl.DrawRectangleRounded(rec, 0.035, 10, panelCol)
+	rl.DrawRectangleRoundedLinesEx(rec, 0.035, 10, 1.25, borderCol)
 	// Crisp top accent bar
 	rl.DrawRectangle(x+14, y+1, w-28, 2, accent)
 }
@@ -5190,7 +5484,8 @@ func fitInputTail(prefix, input, suffix string, fontSize, maxWidth int32) string
 	return prefix + suffix
 }
 
-func drawMiniRadar(cx, cy, radius int32, cam rl.Camera3D, lookVec rl.Vector3, ns *NetState, portals []WorldPortal) {
+func drawMiniRadar(cx, cy, radius int32, cam rl.Camera3D, lookVec rl.Vector3, ns *NetState, portals []WorldPortal, zoom float32) {
+	if zoom <= 0 { zoom = 1.5 }
 	rl.DrawCircle(cx, cy, float32(radius), rl.NewColor(11, 15, 24, 220))
 	rl.DrawCircleLines(cx, cy, float32(radius), rl.NewColor(75, 105, 145, 235))
 	rl.DrawCircleLines(cx, cy, float32(radius)*0.55, rl.NewColor(45, 62, 88, 160))
@@ -5205,8 +5500,8 @@ func drawMiniRadar(cx, cy, radius int32, cam rl.Camera3D, lookVec rl.Vector3, ns
 		if len(portal.Pos) != 3 {
 			continue
 		}
-		dx := (portal.Pos[0] - cam.Position.X) * 1.5
-		dz := (portal.Pos[2] - cam.Position.Z) * 1.5
+		dx := (portal.Pos[0] - cam.Position.X) * zoom
+		dz := (portal.Pos[2] - cam.Position.Z) * zoom
 		dist := float32(math.Sqrt(float64(dx*dx + dz*dz)))
 		if dist > float32(radius-5) {
 			scale := float32(radius-5) / dist
@@ -5222,8 +5517,8 @@ func drawMiniRadar(cx, cy, radius int32, cam rl.Camera3D, lookVec rl.Vector3, ns
 		if time.Since(peer.LastSeen) > 10*time.Second || ns.blockedPeers[peer.PubKey] {
 			continue
 		}
-		dx := (peer.Pos.X - cam.Position.X) * 1.5
-		dz := (peer.Pos.Z - cam.Position.Z) * 1.5
+		dx := (peer.Pos.X - cam.Position.X) * zoom
+		dz := (peer.Pos.Z - cam.Position.Z) * zoom
 		dist := float32(math.Sqrt(float64(dx*dx + dz*dz)))
 		if dist > float32(radius-5) {
 			scale := float32(radius-5) / dist
@@ -5438,6 +5733,184 @@ func handleChatCommand(
 		} else {
 			ns.addChat(fmt.Sprintf("[SPAWN]: Set spawn to [%.2f, %.2f, %.2f]", safe.X, safe.Y, safe.Z))
 		}
+		return
+	}
+	if input == "/theme" || strings.HasPrefix(input, "/theme ") {
+		arg := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(input, "/theme")))
+		if arg == "" || arg == "list" {
+			ns.addChat("[THEME]: Presets: midnight, amber, phosphor, nextstep (custom colors in theme.toml)")
+			return
+		}
+		if cfg != nil && settingsPath != "" {
+			cfg.Theme = arg
+			saveClientSettings(settingsPath, *cfg)
+		}
+		ns.addChat("[THEME]: Selected preset " + arg + " (reopen/restart or edit theme.toml to customize RGBA hex values)")
+		return
+	}
+	if input == "/emojis" {
+		ns.addChat("[EMOJIS]: :wave: :shrug: :gg: :smile: :grin: :wink: :heart: :star: :fire: :note: :ok: :no: :up: :diamond: :flex: (plus /react <sym>)")
+		return
+	}
+	if input == "/react" || strings.HasPrefix(input, "/react ") {
+		sym := resolveReactionSymbol(strings.TrimPrefix(input, "/react"))
+		ns.mu.RLock()
+		n := ns.nick
+		ns.mu.RUnlock()
+		act := "reacts " + sym
+		formatted := fmt.Sprintf("* %s %s", formatPeerTag(n, kp.PubHex()), act)
+		_ = ns.sendJSON(WireMsg{Type: "CHAT", Channel: "global", Text: "* " + act})
+		ns.addChatColor(formatted, rl.NewColor(235, 195, 120, 255))
+		return
+	}
+	if input == "/wave" || input == "/gg" || input == "/shrug" {
+		act := "waves hello."
+		if input == "/gg" {
+			act = "calls GG."
+		} else if input == "/shrug" {
+			act = "shrugs ¯\\_(ツ)_/¯"
+		}
+		ns.mu.RLock()
+		n := ns.nick
+		ns.mu.RUnlock()
+		formatted := fmt.Sprintf("* %s %s", formatPeerTag(n, kp.PubHex()), act)
+		_ = ns.sendJSON(WireMsg{Type: "CHAT", Channel: "global", Text: "* " + act})
+		ns.addChatColor(formatted, rl.NewColor(235, 195, 120, 255))
+		return
+	}
+	if input == "/who" || input == "/nearby" {
+		ns.mu.RLock()
+		var list []*RemotePeer
+		for _, p := range ns.peers {
+			if time.Since(p.LastSeen) <= 15*time.Second && !ns.blockedPeers[p.PubKey] {
+				list = append(list, p)
+			}
+		}
+		ns.mu.RUnlock()
+		if len(list) == 0 {
+			ns.addChat("[WHO]: No other active peers nearby.")
+			return
+		}
+		for _, p := range list {
+			d := rl.Vector3Distance(curPos, p.Pos)
+			fr := ""
+			ns.mu.RLock()
+			if al, ok := ns.friends[strings.ToLower(p.PubKey)]; ok {
+				fr = " [FRIEND:" + al + "]"
+			}
+			ns.mu.RUnlock()
+			ns.addChat(fmt.Sprintf("[WHO]: %s (%s..) — %.1fm%s", formatPeerTag(p.Nick, p.PubKey), p.PubKey[:minInt(8, len(p.PubKey))], d, fr))
+		}
+		return
+	}
+	if strings.HasPrefix(input, "/r ") {
+		msgText := strings.TrimSpace(strings.TrimPrefix(input, "/r "))
+		if msgText == "" {
+			ns.addChat("[USAGE]: /r <message>")
+			return
+		}
+		ns.mu.RLock()
+		tgtPub := ns.lastWhisperFromPub
+		tgtNick := ns.lastWhisperFromNick
+		myN := ns.nick
+		ns.mu.RUnlock()
+		if !isValidHex64(tgtPub) {
+			ns.addChat("[WHISPER]: No recent incoming whisper to reply to.")
+			return
+		}
+		_ = ns.sendJSON(WireMsg{Type: "CHAT", Channel: "whisper", TargetPub: tgtPub, Text: msgText})
+		ns.addChat(fmt.Sprintf("[WHISPER -> %s (%s)]: %s", formatPeerTag(tgtNick, tgtPub), formatPeerTag(myN, kp.PubHex()), msgText))
+		return
+	}
+	if input == "/friend" || strings.HasPrefix(input, "/friend ") {
+		parts := strings.Fields(strings.TrimPrefix(input, "/friend"))
+		friendsPath := filepath.Join(filepath.Dir(ns.cacheDir), "friends.toml")
+		if len(parts) == 0 || strings.EqualFold(parts[0], "list") {
+			ns.mu.RLock()
+			if len(ns.friends) == 0 {
+				ns.mu.RUnlock()
+				ns.addChat("[FRIEND]: Friends list is empty. Use /friend add <nick|pubkey> [alias].")
+				return
+			}
+			var pks []string
+			for k := range ns.friends {
+				pks = append(pks, k)
+			}
+			sort.Strings(pks)
+			for _, pk := range pks {
+				ns.addChat(fmt.Sprintf("[FRIEND]: %s (%s..)", ns.friends[pk], pk[:8]))
+			}
+			ns.mu.RUnlock()
+			return
+		}
+		sub := strings.ToLower(parts[0])
+		if sub == "del" || sub == "remove" {
+			if len(parts) < 2 {
+				ns.addChat("[USAGE]: /friend del <alias|pubkey-prefix>")
+				return
+			}
+			q := strings.ToLower(parts[1])
+			ns.mu.Lock()
+			removed := ""
+			for pk, al := range ns.friends {
+				if strings.HasPrefix(pk, q) || strings.EqualFold(al, q) {
+					removed = al
+					delete(ns.friends, pk)
+					break
+				}
+			}
+			if removed != "" {
+				saveFriendsTOML(friendsPath, ns.friends)
+			}
+			ns.mu.Unlock()
+			if removed != "" {
+				ns.addChat("[FRIEND]: Removed " + removed)
+			} else {
+				ns.addChat("[FRIEND]: No friend matching " + parts[1])
+			}
+			return
+		}
+		if sub == "add" {
+			if len(parts) < 2 {
+				ns.addChat("[USAGE]: /friend add <nick|pubkey> [alias]")
+				return
+			}
+			q := strings.ToLower(parts[1])
+			var resolvedPub, resolvedAlias string
+			if isValidHex64(q) {
+				resolvedPub = q
+			} else {
+				ns.mu.RLock()
+				for pk, peer := range ns.peers {
+					if strings.HasPrefix(strings.ToLower(pk), q) || strings.EqualFold(peer.Nick, parts[1]) {
+						resolvedPub = strings.ToLower(pk)
+						resolvedAlias = sanitizeDisplayText(peer.Nick, 24)
+						break
+					}
+				}
+				ns.mu.RUnlock()
+			}
+			if len(parts) >= 3 {
+				resolvedAlias = sanitizeDisplayText(strings.Join(parts[2:], " "), 24)
+			}
+			if !isValidHex64(resolvedPub) {
+				ns.addChat("[FRIEND]: Could not resolve player/pubkey " + parts[1])
+				return
+			}
+			if resolvedAlias == "" {
+				resolvedAlias = resolvedPub[:8]
+			}
+			ns.mu.Lock()
+			if ns.friends == nil {
+				ns.friends = make(map[string]string)
+			}
+			ns.friends[resolvedPub] = resolvedAlias
+			saveFriendsTOML(friendsPath, ns.friends)
+			ns.mu.Unlock()
+			ns.addChat(fmt.Sprintf("[FRIEND]: Added %s (%s..)", resolvedAlias, resolvedPub[:8]))
+			return
+		}
+		ns.addChat("[USAGE]: /friend list | add <nick|pubkey> [alias] | del <alias|pubkey>")
 		return
 	}
 	if input == "/trades" {
@@ -5721,11 +6194,16 @@ func handleChatCommand(
 				cfg.Nick = newNick
 				saveClientSettings(settingsPath, *cfg)
 			}
+			sc := float32(1.0)
+			if cfg != nil && cfg.AvatarScale >= 0.25 && cfg.AvatarScale <= 4.0 {
+				sc = cfg.AvatarScale
+			}
 			_ = ns.sendJSON(WireMsg{
 				Type:       "STATE",
 				Nick:       newNick,
 				Pos:        []float32{pos.X, pos.Y, pos.Z},
 				AvatarHash: av,
+				Scale:      sc,
 			})
 			ns.addChat("[SYS]: Nickname saved to settings.toml -> " + newNick)
 		}
@@ -5842,7 +6320,7 @@ func handleChatCommand(
 		return
 	}
 	if strings.HasPrefix(input, "/say ") {
-		txt := strings.TrimSpace(strings.TrimPrefix(input, "/say "))
+		txt := expandChatShortcodes(strings.TrimSpace(strings.TrimPrefix(input, "/say ")))
 		if txt != "" {
 			_ = ns.sendJSON(WireMsg{Type: "CHAT", Channel: "proximity", Text: txt})
 			ns.mu.RLock()
@@ -5853,11 +6331,12 @@ func handleChatCommand(
 		return
 	}
 
-	_ = ns.sendJSON(WireMsg{Type: "CHAT", Channel: "global", Text: input})
+	expanded := expandChatShortcodes(input)
+	_ = ns.sendJSON(WireMsg{Type: "CHAT", Channel: "global", Text: expanded})
 	ns.mu.RLock()
 	n := ns.nick
 	ns.mu.RUnlock()
-	ns.addChat(fmt.Sprintf("[%s]: %s", formatPeerTag(n, kp.PubHex()), input))
+	ns.addChat(fmt.Sprintf("[%s]: %s", formatPeerTag(n, kp.PubHex()), expanded))
 }
 
 func runRelayLoop(ctx context.Context, relayURL string, kp *identity.Keypair, ns *NetState) {
@@ -6225,6 +6704,16 @@ func runRelaySession(ctx context.Context, conn *websocket.Conn, relayHost string
 				prefix = "LOCAL "
 			} else if msg.Channel == "whisper" {
 				prefix = "WHISPER "
+				if isValidHex64(msg.PubKey) {
+					ns.mu.Lock()
+					ns.lastWhisperFromPub = strings.ToLower(msg.PubKey)
+					if strings.TrimSpace(msg.Nick) != "" {
+						ns.lastWhisperFromNick = sanitizeDisplayText(msg.Nick, 24)
+					} else if ns.lastWhisperFromNick == "" {
+						ns.lastWhisperFromNick = msg.PubKey[:8]
+					}
+					ns.mu.Unlock()
+				}
 			}
 			if msg.Channel == "global" && strings.HasPrefix(msg.Text, "* ") {
 				ns.addChatColor(fmt.Sprintf("* %s %s", label, strings.TrimPrefix(msg.Text, "* ")), rl.NewColor(235, 195, 120, 255))

@@ -105,6 +105,7 @@ type WorldConfigTOML struct {
 	} `toml:"world"`
 	Rules struct {
 		PlacementMode string   `toml:"placement_mode"`
+		MaxPlayers    int      `toml:"max_players"`
 		Admins        []string `toml:"admins"`
 		FederatedBans *bool    `toml:"federated_bans"`
 		BanFeeds      []string `toml:"ban_feeds"`
@@ -124,8 +125,12 @@ type StatusResponse struct {
 	WorldURL      string `json:"world_url,omitempty"`
 	PlacementMode string `json:"placement_mode"`
 	Online        int    `json:"online"`
+	MaxPlayers    int    `json:"max_players,omitempty"`
 	Props         int    `json:"props"`
 	Portals       int    `json:"portals,omitempty"`
+	AuthFailures  uint64 `json:"auth_failures,omitempty"`
+	RateLimited   uint64 `json:"rate_limited,omitempty"`
+	DroppedFrames uint64 `json:"dropped_frames,omitempty"`
 	UptimeSec     int64  `json:"uptime_sec"`
 	LastSeenUnix  int64  `json:"last_seen_unix,omitempty"`
 }
@@ -173,27 +178,37 @@ func (c *ClientConn) close() {
 	})
 }
 
-func (c *ClientConn) enqueueJSON(v any, dropOK bool) {
+func (c *ClientConn) enqueueJSON(v any, dropOK bool, droppedCounter ...*atomic.Uint64) {
 	b, err := json.Marshal(v)
 	if err != nil {
 		return
 	}
-	c.enqueueRaw(websocket.TextMessage, b, dropOK)
+	var ctr *atomic.Uint64
+	if len(droppedCounter) > 0 {
+		ctr = droppedCounter[0]
+	}
+	c.enqueueRaw(websocket.TextMessage, b, dropOK, ctr)
 }
 
-func (c *ClientConn) enqueueRaw(msgType int, payload []byte, dropOK bool) {
+func (c *ClientConn) enqueueRaw(msgType int, payload []byte, dropOK bool, droppedCounter *atomic.Uint64) {
 	defer func() { _ = recover() }()
 	frame := outboundFrame{msgType: msgType, data: payload, dropOK: dropOK}
 	if dropOK {
 		select {
 		case c.send <- frame:
 		default:
+			if droppedCounter != nil {
+				droppedCounter.Add(1)
+			}
 		}
 		return
 	}
 	select {
 	case c.send <- frame:
 	case <-time.After(250 * time.Millisecond):
+		if droppedCounter != nil {
+			droppedCounter.Add(1)
+		}
 		go c.close()
 	}
 }
@@ -236,13 +251,18 @@ type RelayServer struct {
 	worldDir      string
 	serveHTTP     bool
 	placementMode string
+	maxPlayers    int
 	trustProxy    bool
 	verbose       atomic.Bool
+	authFailures  atomic.Uint64
+	rateLimited   atomic.Uint64
+	droppedFrames atomic.Uint64
 	announceURL   string
 	worldURL      string
 	startedAt     time.Time
 
 	mu              sync.RWMutex
+	propCacheMu     sync.Mutex
 	worldTitle      string
 	worldMOTD       string
 	worldSpawn      []float32
@@ -279,12 +299,54 @@ type RelayAssetAssembler struct {
 	CreatedAt time.Time
 }
 
+type RelayJSONConfig struct {
+	Addr          string   `json:"addr"`
+	Domain        string   `json:"domain"`
+	Dir           string   `json:"dir"`
+	HTTP          bool     `json:"http"`
+	Placement     string   `json:"placement"`
+	MaxPlayers    int      `json:"max_players"`
+	TrustProxy    bool     `json:"trust_proxy"`
+	AnnounceURL   string   `json:"announce_url"`
+	Admins        []string `json:"admins"`
+	LogPath       string   `json:"log"`
+	Template      string   `json:"template"`
+	Verbose       bool     `json:"verbose"`
+}
+
+func loadOrInitRelayConfig(path string) (RelayJSONConfig, error) {
+	cfg := RelayJSONConfig{
+		Addr:      "0.0.0.0:7777",
+		Dir:       "./world",
+		HTTP:      true,
+		Placement: "ephemeral",
+		Template:  "plaza",
+	}
+	raw, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		b, mErr := json.MarshalIndent(cfg, "", "  ")
+		if mErr == nil {
+			_ = os.WriteFile(path, append(b, '\n'), 0644)
+		}
+		return cfg, nil
+	}
+	if err != nil {
+		return cfg, err
+	}
+	if uErr := json.Unmarshal(raw, &cfg); uErr != nil {
+		return cfg, uErr
+	}
+	return cfg, nil
+}
+
 func main() {
+	configFlag := flag.String("config", "", "Optional path to JSON relay config file (auto-created if missing)")
 	addr := flag.String("addr", "0.0.0.0:7777", "Listen address (host:port)")
 	domain := flag.String("domain", "", "Public domain or IP bound to Ed25519 challenges (auto-detected from -addr if empty)")
 	worldDir := flag.String("dir", "./world", "World folder to auto-create and serve")
 	serveHTTP := flag.Bool("http", true, "Serve world files over HTTP on the same port (disable if using Apache/Nginx)")
 	placement := flag.String("placement", "ephemeral", "Prop placement mode: forbid | ephemeral | admin_only | persistent")
+	maxPlayersFlag := flag.Int("max-players", 0, "Optional concurrent player cap (0 = unlimited)")
 	trustProxy := flag.Bool("trust-proxy", false, "Trust X-Real-IP / X-Forwarded-For headers from a local reverse proxy (Nginx/Caddy)")
 	announceFlag := flag.String("announce", "", "Optional public directory HTTP(S) URL to POST status pings every 60s")
 	adminFlag := flag.String("admin", "", "Comma-separated 64-char hex Ed25519 admin public keys (in addition to world.toml rules.admins)")
@@ -292,6 +354,51 @@ func main() {
 	templateFlag := flag.String("template", "plaza", "Starter world GLB preset when initializing a new dir: plaza | lounge | skybridge | gallery")
 	verboseFlag := flag.Bool("verbose", false, "Enable verbose P2P chunk, asset, and WebSocket debug logging")
 	flag.Parse()
+
+	if strings.TrimSpace(*configFlag) != "" {
+		rcfg, cErr := loadOrInitRelayConfig(strings.TrimSpace(*configFlag))
+		if cErr != nil {
+			log.Fatalf("invalid relay config %s: %v", *configFlag, cErr)
+		}
+		setFlags := make(map[string]bool)
+		flag.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+		if !setFlags["addr"] && rcfg.Addr != "" {
+			*addr = rcfg.Addr
+		}
+		if !setFlags["domain"] && rcfg.Domain != "" {
+			*domain = rcfg.Domain
+		}
+		if !setFlags["dir"] && rcfg.Dir != "" {
+			*worldDir = rcfg.Dir
+		}
+		if !setFlags["http"] {
+			*serveHTTP = rcfg.HTTP
+		}
+		if !setFlags["placement"] && rcfg.Placement != "" {
+			*placement = rcfg.Placement
+		}
+		if !setFlags["max-players"] && rcfg.MaxPlayers > 0 {
+			*maxPlayersFlag = rcfg.MaxPlayers
+		}
+		if !setFlags["trust-proxy"] {
+			*trustProxy = rcfg.TrustProxy
+		}
+		if !setFlags["announce"] && rcfg.AnnounceURL != "" {
+			*announceFlag = rcfg.AnnounceURL
+		}
+		if !setFlags["log"] && rcfg.LogPath != "" {
+			*logFileFlag = rcfg.LogPath
+		}
+		if !setFlags["template"] && rcfg.Template != "" {
+			*templateFlag = rcfg.Template
+		}
+		if !setFlags["verbose"] {
+			*verboseFlag = rcfg.Verbose
+		}
+		if !setFlags["admin"] && len(rcfg.Admins) > 0 {
+			*adminFlag = strings.Join(rcfg.Admins, ",")
+		}
+	}
 
 	log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
 
@@ -365,6 +472,7 @@ func main() {
 		worldDir:      *worldDir,
 		serveHTTP:     *serveHTTP,
 		placementMode: *placement,
+		maxPlayers:    *maxPlayersFlag,
 		trustProxy:    *trustProxy,
 		announceURL:   announceTarget,
 		worldURL:      joinURL,
@@ -779,6 +887,9 @@ func (s *RelayServer) reloadConfigFiles(force bool) {
 				pm := strings.ToLower(strings.TrimSpace(wc.Rules.PlacementMode))
 				if pm == "forbid" || pm == "ephemeral" || pm == "admin_only" || pm == "persistent" {
 					s.placementMode = pm
+				}
+				if wc.Rules.MaxPlayers > 0 {
+					s.maxPlayers = wc.Rules.MaxPlayers
 				}
 				if wc.Rules.FederatedBans != nil {
 					s.federatedBans = *wc.Rules.FederatedBans
@@ -1389,8 +1500,12 @@ func (s *RelayServer) handleStatus(w http.ResponseWriter, r *http.Request) {
 		WorldURL:      s.worldURL,
 		PlacementMode: s.placementMode,
 		Online:        len(s.clients),
+		MaxPlayers:    s.maxPlayers,
 		Props:         len(s.props),
 		Portals:       len(s.worldPortals),
+		AuthFailures:  s.authFailures.Load(),
+		RateLimited:   s.rateLimited.Load(),
+		DroppedFrames: s.droppedFrames.Load(),
 		UptimeSec:     int64(time.Since(s.startedAt).Seconds()),
 	}
 	s.mu.RUnlock()
@@ -1793,6 +1908,8 @@ func (s *RelayServer) handleRelayCacheChunk(senderPub string, msg WireMsg) bool 
 		log.Printf("Rejected SHA-256 mismatch for prop cache %s", hLower[:12])
 		return true
 	}
+	s.propCacheMu.Lock()
+	defer s.propCacheMu.Unlock()
 	if s.propCacheDiskUsage()+int64(len(full)) > MaxTotalPropCacheBytes {
 		log.Printf("Skipped caching prop %s: prop_cache %dMB limit reached", hLower[:12], MaxTotalPropCacheBytes/(1024*1024))
 		return true
@@ -2415,6 +2532,7 @@ func (s *RelayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !identity.VerifyChallenge(auth.PubKey, nonce, ts, s.domain, auth.Signature) {
+		s.authFailures.Add(1)
 		log.Printf("Rejected invalid Ed25519 signature from %s", ip)
 		_ = conn.SetWriteDeadline(time.Now().Add(WriteWait))
 		_ = conn.WriteJSON(WireMsg{
@@ -2495,6 +2613,16 @@ func (s *RelayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 	})
 
 	s.mu.Lock()
+	if s.maxPlayers > 0 && len(s.clients) >= s.maxPlayers && s.clients[auth.PubKey] == nil {
+		s.mu.Unlock()
+		_ = conn.SetWriteDeadline(time.Now().Add(WriteWait))
+		_ = conn.WriteJSON(WireMsg{
+			Type:    "ERROR",
+			Code:    "ERR_WORLD_FULL",
+			Message: fmt.Sprintf("world is full (%d/%d players)", s.maxPlayers, s.maxPlayers),
+		})
+		return
+	}
 	if old, exists := s.clients[auth.PubKey]; exists {
 		old.close()
 	}
@@ -2852,6 +2980,7 @@ func (s *RelayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 		case "CHAT":
 			now := time.Now()
 			if !cc.lastChatAt.IsZero() && now.Sub(cc.lastChatAt) < 250*time.Millisecond {
+				s.rateLimited.Add(1)
 				s.sendError(cc, "ERR_RATE_LIMIT", "chat rate limit exceeded")
 				continue
 			}
@@ -2876,6 +3005,8 @@ func (s *RelayServer) handleWS(w http.ResponseWriter, r *http.Request) {
 
 			// Handle admin slash commands if sender is in admins list
 			if txt == "/setspawn" || strings.HasPrefix(txt, "/setspawn ") ||
+				strings.HasPrefix(txt, "/setmotd ") || txt == "/setmotd" ||
+				strings.HasPrefix(txt, "/moveprop ") || txt == "/moveprop" ||
 				strings.HasPrefix(txt, "/addportal ") || txt == "/addportal" ||
 				strings.HasPrefix(txt, "/delportal ") || txt == "/delportal" ||
 				txt == "/clearportals" ||
@@ -2950,6 +3081,64 @@ func (s *RelayServer) handleAdminCommand(cc *ClientConn, cmd string) {
 	switch {
 	case cmd == "/setspawn" || strings.HasPrefix(cmd, "/setspawn "):
 		s.handleAdminSpawnCmd(cc, cmd)
+	case cmd == "/setmotd" || strings.HasPrefix(cmd, "/setmotd "):
+		newMotd := sanitizeControlChars(strings.TrimPrefix(cmd, "/setmotd"), 240)
+		s.mu.Lock()
+		s.worldMOTD = newMotd
+		s.mu.Unlock()
+		s.broadcast("", WireMsg{
+			Type:      "CHAT",
+			Nick:      "MOTD",
+			Channel:   "whisper",
+			Text:      newMotd,
+			Timestamp: time.Now().Unix(),
+		}, false)
+		cc.enqueueJSON(WireMsg{
+			Type:      "CHAT",
+			PubKey:    cc.pubKey,
+			Nick:      "RELAY",
+			Channel:   "whisper",
+			Text:      "Updated world MOTD: " + newMotd,
+			Timestamp: time.Now().Unix(),
+		}, false)
+	case cmd == "/moveprop" || strings.HasPrefix(cmd, "/moveprop "):
+		parts := strings.Fields(strings.TrimPrefix(cmd, "/moveprop"))
+		if len(parts) < 4 {
+			s.sendError(cc, "ERR_INVALID_PROP", "usage: /moveprop <prop_id> <x> <y> <z> [scale]")
+			return
+		}
+		pid := parts[0]
+		var x, y, z float32
+		if _, err := fmt.Sscanf(strings.Join(parts[1:4], " "), "%f %f %f", &x, &y, &z); err != nil || !finiteVec3([]float32{x, y, z}) {
+			s.sendError(cc, "ERR_INVALID_PROP", "invalid coordinates for /moveprop")
+			return
+		}
+		s.mu.Lock()
+		pr, ok := s.props[pid]
+		if !ok {
+			s.mu.Unlock()
+			s.sendError(cc, "ERR_NOT_FOUND", "prop not found: "+pid)
+			return
+		}
+		pr.Pos = []float32{x, y, z}
+		if len(parts) >= 5 {
+			var sc float32
+			if _, err := fmt.Sscanf(parts[4], "%f", &sc); err == nil && sc > 0 && sc <= 25.0 {
+				pr.Scale = sc
+			}
+		}
+		s.props[pid] = pr
+		s.savePersistentPropsLocked()
+		s.mu.Unlock()
+		s.broadcast("", pr, false)
+		cc.enqueueJSON(WireMsg{
+			Type:      "CHAT",
+			PubKey:    cc.pubKey,
+			Nick:      "RELAY",
+			Channel:   "whisper",
+			Text:      fmt.Sprintf("Moved prop %s -> [%.2f, %.2f, %.2f].", pid, x, y, z),
+			Timestamp: time.Now().Unix(),
+		}, false)
 	case cmd == "/addportal" || strings.HasPrefix(cmd, "/addportal ") ||
 		cmd == "/delportal" || strings.HasPrefix(cmd, "/delportal ") ||
 		cmd == "/clearportals":
@@ -3696,7 +3885,7 @@ func (s *RelayServer) relayVoice(sender *ClientConn, packet []byte) {
 	s.mu.RUnlock()
 
 	for _, t := range targets {
-		t.enqueueRaw(websocket.BinaryMessage, packet, true)
+		t.enqueueRaw(websocket.BinaryMessage, packet, true, &s.droppedFrames)
 	}
 }
 
