@@ -245,6 +245,7 @@ type ClientSettings struct {
  FOV float32 `toml:"fov"`
  MouseSens float32 `toml:"mouse_sens"`
  VoiceVolume float32 `toml:"voice_volume"`
+ SFXVolume float32 `toml:"sfx_volume"`
  AmbientVol float32 `toml:"ambient_volume"`
  RadarZoom float32 `toml:"radar_zoom"`
  ShowRadar bool `toml:"show_radar"`
@@ -254,7 +255,48 @@ type ClientSettings struct {
  ShowHints bool `toml:"show_hints"`
  EnableFog bool `toml:"enable_fog"`
  ShowWaypoint bool `toml:"show_waypoint"`
+ ChatChime bool `toml:"chat_chime"`
+ FootstepSFX bool `toml:"footstep_sfx"`
  Outfits map[string]OutfitPreset `toml:"outfits"`
+}
+
+type SavedWaypoint struct {
+ Name string `toml:"name"`
+ WorldURL string `toml:"world_url"`
+ Pos []float32 `toml:"pos"`
+ Yaw float32 `toml:"yaw"`
+}
+
+func loadWaypointsTOML(path string) []SavedWaypoint {
+ b, err := os.ReadFile(path)
+ if err != nil {
+ return nil
+ }
+ var parsed struct {
+ Waypoints []SavedWaypoint `toml:"waypoints"`
+ }
+ if _, err := toml.Decode(string(b), &parsed); err != nil {
+ return nil
+ }
+ var out []SavedWaypoint
+ for _, w := range parsed.Waypoints {
+ if strings.TrimSpace(w.Name) != "" && finiteVec3(w.Pos) {
+ out = append(out, w)
+ }
+ }
+ return out
+}
+
+func saveWaypointsTOML(path string, list []SavedWaypoint) {
+ var sb strings.Builder
+ for _, w := range list {
+ if len(w.Pos) != 3 {
+ continue
+ }
+ fmt.Fprintf(&sb, "[[waypoints]]\nname = %q\nworld_url = %q\npos = [%.2f, %.2f, %.2f]\nyaw = %.1f\n\n",
+ w.Name, w.WorldURL, w.Pos[0], w.Pos[1], w.Pos[2], w.Yaw)
+ }
+ _ = os.WriteFile(path, []byte(sb.String()), 0644)
 }
 
 func defaultClientSettings() ClientSettings {
@@ -264,6 +306,7 @@ func defaultClientSettings() ClientSettings {
  FOV: 72.0,
  MouseSens: 0.0025,
  VoiceVolume: 1.0,
+ SFXVolume: 0.85,
  AmbientVol: 0.65,
  RadarZoom: 1.5,
  ShowRadar: true,
@@ -273,6 +316,8 @@ func defaultClientSettings() ClientSettings {
  ShowHints: true,
  EnableFog: true,
  ShowWaypoint: true,
+ ChatChime: true,
+ FootstepSFX: true,
  Outfits: make(map[string]OutfitPreset),
  }
 }
@@ -293,6 +338,9 @@ func loadClientSettings(path string) ClientSettings {
  }
  if cfg.VoiceVolume < 0 || cfg.VoiceVolume > 2.0 {
  cfg.VoiceVolume = 1.0
+ }
+ if cfg.SFXVolume < 0 || cfg.SFXVolume > 2.0 {
+ cfg.SFXVolume = 0.85
  }
  if cfg.AmbientVol < 0 || cfg.AmbientVol > 1.0 {
  cfg.AmbientVol = 0.65
@@ -319,6 +367,7 @@ func saveClientSettings(path string, cfg ClientSettings) {
  fmt.Fprintf(&sb, "fov = %.1f\n", cfg.FOV)
  fmt.Fprintf(&sb, "mouse_sens = %.4f\n", cfg.MouseSens)
  fmt.Fprintf(&sb, "voice_volume = %.2f\n", cfg.VoiceVolume)
+ fmt.Fprintf(&sb, "sfx_volume = %.2f\n", cfg.SFXVolume)
  fmt.Fprintf(&sb, "ambient_volume = %.2f\n", cfg.AmbientVol)
  fmt.Fprintf(&sb, "radar_zoom = %.2f\n", cfg.RadarZoom)
  fmt.Fprintf(&sb, "show_radar = %v\n", cfg.ShowRadar)
@@ -328,6 +377,8 @@ func saveClientSettings(path string, cfg ClientSettings) {
  fmt.Fprintf(&sb, "show_hints = %v\n", cfg.ShowHints)
  fmt.Fprintf(&sb, "enable_fog = %v\n", cfg.EnableFog)
  fmt.Fprintf(&sb, "show_waypoint = %v\n", cfg.ShowWaypoint)
+ fmt.Fprintf(&sb, "chat_chime = %v\n", cfg.ChatChime)
+ fmt.Fprintf(&sb, "footstep_sfx = %v\n", cfg.FootstepSFX)
  if len(cfg.Outfits) > 0 {
  slots := make([]string, 0, len(cfg.Outfits))
  for k := range cfg.Outfits {
@@ -672,6 +723,10 @@ type SynthSFXBank struct {
  portalWarp rl.Sound
  hauntDrone rl.Sound
  jumpScare rl.Sound
+ propPlace rl.Sound
+ uiPing rl.Sound
+ stepTick rl.Sound
+ landThud rl.Sound
 }
 
 func encodePCM16WAV(samples []int16, sampleRate int) []byte {
@@ -821,6 +876,62 @@ func initSynthSFXBank() *SynthSFXBank {
  bank.jumpScare = loadSynthWAVSound(pcm, sr)
  }
 
+ // 7. Prop placement mechanical lock-in (95ms low-mid thud + crisp tick)
+ {
+ n := sr * 95 / 1000
+ pcm := make([]int16, n)
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ env := math.Exp(-t * 42.0)
+ v := (math.Sin(2.0*math.Pi*190.0*t)*0.55 + math.Sin(2.0*math.Pi*520.0*t)*0.30) * env * 0.70
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.propPlace = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 8. Soft UI/chat alert chime (85ms gentle sine)
+ {
+ n := sr * 85 / 1000
+ pcm := make([]int16, n)
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ env := math.Sin(math.Min(1.0, t/0.01)*math.Pi*0.5) * math.Exp(-t*34.0)
+ v := math.Sin(2.0*math.Pi*784.0*t) * env * 0.45
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.uiPing = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 9. Subtle footstep contact tick (32ms soft low-mid tap)
+ {
+ n := sr * 32 / 1000
+ pcm := make([]int16, n)
+ var seed uint32 = 5150
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ env := math.Exp(-t * 135.0)
+ seed = seed*1664525 + 1013904223
+ grit := (float64(seed>>16)/32768.0 - 1.0) * 0.30
+ body := math.Sin(2.0*math.Pi*165.0*t) * 0.50
+ v := (body + grit) * env * 0.36
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.stepTick = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 10. Landing thud (70ms low thump)
+ {
+ n := sr * 70 / 1000
+ pcm := make([]int16, n)
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ env := math.Exp(-t * 58.0)
+ v := (math.Sin(2.0*math.Pi*98.0*t)*0.65 + math.Sin(2.0*math.Pi*145.0*t)*0.25) * env * 0.55
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.landThud = loadSynthWAVSound(pcm, sr)
+ }
+
  bank.ready = true
  return bank
 }
@@ -835,6 +946,10 @@ func (b *SynthSFXBank) Unload() {
  rl.UnloadSound(b.portalWarp)
  rl.UnloadSound(b.hauntDrone)
  rl.UnloadSound(b.jumpScare)
+ rl.UnloadSound(b.propPlace)
+ rl.UnloadSound(b.uiPing)
+ rl.UnloadSound(b.stepTick)
+ rl.UnloadSound(b.landThud)
  b.ready = false
 }
 
@@ -890,6 +1005,7 @@ type NetState struct {
  assemblies map[string]*AssetAssembler
  readyModels []string
  invDirty bool
+ chatAlertPending atomic.Bool
  chatLog []ChatEntry
  nick string
  muted bool
@@ -2597,13 +2713,21 @@ func main() {
  velY := float32(0.0)
  lastPortalHop := time.Time{}
  ghostActive := false
+ wireframePreview := false
+ groundSnap := false
+ chatScrollOffset := 0
+ waypointsPath := filepath.Join(baseDir, "waypoints.toml")
+ waypoints := loadWaypointsTOML(waypointsPath)
+ activeWaypointIdx := -1
+ stepAccum := float32(0.0)
+ wasGrounded := true
  grabbedPropID := ""
  var ownedPropIDs []string
  nearProps := make(map[string]bool)
  visitedWorlds := []string{activeWorld.URL}
  var hopToWorld func(targetURL string, recordHistory bool)
  hopToWorld = func(targetURL string, recordHistory bool) {
- sfx.play(sfx.portalWarp, cfg.VoiceVolume)
+ sfx.play(sfx.portalWarp, cfg.SFXVolume)
  targetURL = normalizeWorldURL(targetURL)
  prevURL := activeWorld.URL
  netState.addChat("[PORTAL]: Loading " + targetURL + " ...")
@@ -3051,6 +3175,9 @@ func main() {
  netState.addChat("[SYS]: You are now marked [AFK] after 3m of inactivity")
  }
 
+ if netState.chatAlertPending.Swap(false) && cfg.ChatChime && !chatActive {
+ sfx.play(sfx.uiPing, cfg.SFXVolume*0.55)
+ }
  netState.mu.Lock()
  hasIncomingOffer := len(netState.incomingXfers) > 0
  needInvRescan := netState.invDirty
@@ -3484,6 +3611,24 @@ func main() {
  ghostPos.Z += ghostZOffset
  ghostYaw := float32(math.Atan2(float64(forward.X), float64(forward.Z))*(180.0/math.Pi)) + ghostYawOffset
 
+ if groundSnap {
+ probeTop := rl.NewVector3(ghostPos.X, ghostPos.Y+3.0, ghostPos.Z)
+ hitRay := rl.NewRay(probeTop, rl.NewVector3(0, -1, 0))
+ bestSurfY := float32(-9999.0)
+ if ghostPos.X >= -32.0 && ghostPos.X <= 32.0 && ghostPos.Z >= -32.0 && ghostPos.Z <= 32.0 {
+ bestSurfY = 0.0
+ }
+ for i := int32(0); i < worldModel.MeshCount; i++ {
+ h := rl.GetRayCollisionMesh(hitRay, worldModel.GetMeshes()[i], worldModel.Transform)
+ if h.Hit && h.Distance <= 8.0 && h.Point.Y > bestSurfY {
+ bestSurfY = h.Point.Y
+ }
+ }
+ if bestSurfY > -9000.0 {
+ ghostPos.Y = bestSurfY + ghostYOffset
+ }
+ }
+
  if snapToGrid {
  ghostPos.X = float32(math.Round(float64(ghostPos.X)))
  ghostPos.Y = float32(math.Round(float64(ghostPos.Y)*2.0) / 2.0)
@@ -3585,12 +3730,12 @@ func main() {
  helpOpen = false
  }
  } else if settingsOpen {
- // 0: FOV, 1: Mouse Sens, 2: Voice Volume, 3: Ambient Radio Vol, 4: Avatar Scale, 5: Mini-Radar, 6: Nameplates, 7: Crosshair, 8: Distance Fog
+ // 0: FOV, 1: Mouse Sens, 2: Voice Volume, 3: SFX Volume, 4: Ambient Radio Vol, 5: Avatar Scale, 6: Mini-Radar, 7: Nameplates, 8: Crosshair, 9: Distance Fog
  if rl.IsKeyPressed(rl.KeyDown) || rl.IsKeyPressed(rl.KeyS) {
- settingsCursor = (settingsCursor + 1) % 9
+ settingsCursor = (settingsCursor + 1) % 10
  }
  if rl.IsKeyPressed(rl.KeyUp) || rl.IsKeyPressed(rl.KeyW) {
- settingsCursor = (settingsCursor + 8) % 9
+ settingsCursor = (settingsCursor + 9) % 10
  }
  left := rl.IsKeyPressed(rl.KeyLeft) || rl.IsKeyPressed(rl.KeyA)
  right := rl.IsKeyPressed(rl.KeyRight) || rl.IsKeyPressed(rl.KeyD) || rl.IsKeyPressed(rl.KeyEnter)
@@ -3608,17 +3753,20 @@ func main() {
  case 2:
  cfg.VoiceVolume = clampFloat32(cfg.VoiceVolume+dir*0.1, 0.0, 2.0)
  case 3:
+ cfg.SFXVolume = clampFloat32(cfg.SFXVolume+dir*0.1, 0.0, 2.0)
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.85)
+ case 4:
  cfg.AmbientVol = clampFloat32(cfg.AmbientVol+dir*0.1, 0.0, 1.0)
  startWorldAudio(activeWorld)
- case 4:
- cfg.AvatarScale = clampFloat32(cfg.AvatarScale+dir*0.1, 0.25, 4.0)
  case 5:
- cfg.ShowRadar = !cfg.ShowRadar
+ cfg.AvatarScale = clampFloat32(cfg.AvatarScale+dir*0.1, 0.25, 4.0)
  case 6:
- cfg.ShowTags = !cfg.ShowTags
+ cfg.ShowRadar = !cfg.ShowRadar
  case 7:
- cfg.ShowCross = !cfg.ShowCross
+ cfg.ShowTags = !cfg.ShowTags
  case 8:
+ cfg.ShowCross = !cfg.ShowCross
+ case 9:
  cfg.EnableFog = !cfg.EnableFog
  setModelFog(worldModel, cfg.EnableFog)
  for _, m := range loadedModels {
@@ -3889,13 +4037,13 @@ func main() {
  for key := rl.GetCharPressed(); key > 0; key = rl.GetCharPressed() {
  if key >= 32 && key <= 126 && len(dirConnectInput) < 200 {
  dirConnectInput += string(rune(key))
- sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.65)
  }
  }
  if (rl.IsKeyPressed(rl.KeyBackspace) || rl.IsKeyPressedRepeat(rl.KeyBackspace)) && len(dirConnectInput) > 0 {
  runes := []rune(dirConnectInput)
  dirConnectInput = string(runes[:len(runes)-1])
- sfx.play(sfx.keyBack, cfg.VoiceVolume*0.65)
+ sfx.play(sfx.keyBack, cfg.SFXVolume*0.65)
  }
  if rl.IsKeyPressed(rl.KeyEnter) {
  rawEntry := strings.TrimSpace(dirConnectInput)
@@ -4004,13 +4152,13 @@ func main() {
  chatActive = true
  chatHistIdx = len(chatHistory)
  chatDraft = ""
- sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.65)
  } else if rl.IsKeyPressed(rl.KeySlash) {
  chatActive = true
  chatInput = "/"
  chatHistIdx = len(chatHistory)
  chatDraft = "/"
- sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.65)
  } else {
  if rl.IsKeyPressed(rl.KeyF) {
  walkMode = !walkMode
@@ -4106,7 +4254,7 @@ func main() {
  netState.voiceQueue = append(netState.voiceQueue, burst)
  }
  netState.mu.Unlock()
- sfx.play(sfx.jumpScare, cfg.VoiceVolume)
+ sfx.play(sfx.jumpScare, cfg.SFXVolume)
  netState.addChat(fmt.Sprintf("[JUMPSCARE]: [???] lunged in front! (audioReady=%v sfxReady=%v vol=%.2f)", rl.IsAudioDeviceReady(), sfx.ready, cfg.VoiceVolume))
  }
  if rl.IsKeyPressed(rl.KeyF5) && !ghostActive {
@@ -4117,6 +4265,25 @@ func main() {
  thirdPerson = false
  velY = 0
  netState.addChat("[CAMERA]: High overview preset ([F] to return to Walk)")
+ }
+ if rl.IsKeyPressed(rl.KeyF8) {
+ wireframePreview = !wireframePreview
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.65)
+ if wireframePreview {
+ netState.addChat("[BUILD]: Wireframe / Bounding-Box Overlay ON ([F8] to toggle)")
+ } else {
+ netState.addChat("[BUILD]: Wireframe / Bounding-Box Overlay OFF")
+ }
+ }
+ if rl.IsKeyPressed(rl.KeyLeftBracket) {
+ cfg.RadarZoom = clampFloat32(cfg.RadarZoom-0.25, 0.5, 4.0)
+ saveClientSettings(settingsPath, cfg)
+ netState.addChat(fmt.Sprintf("[RADAR]: Zoom -> %.2fx ([ / ] to adjust)", cfg.RadarZoom))
+ }
+ if rl.IsKeyPressed(rl.KeyRightBracket) {
+ cfg.RadarZoom = clampFloat32(cfg.RadarZoom+0.25, 0.5, 4.0)
+ saveClientSettings(settingsPath, cfg)
+ netState.addChat(fmt.Sprintf("[RADAR]: Zoom -> %.2fx ([ / ] to adjust)", cfg.RadarZoom))
  }
 
  // Look-at interaction: [Delete] removes your targeted prop; [C] clones your prop into Build Mode; [E] interacts with prop or offers trade to peer
@@ -4212,7 +4379,30 @@ func main() {
 
  if cursorLocked {
  if walkMode {
+ prevHead := playerHeadPos
  resolveWalkMovement(&cam, &playerHeadPos, spawn, worldModel, float32(dt), cfg.MouseSens, &velY, &grounded, thirdPerson, thirdPersonDist)
+ if cfg.FootstepSFX {
+ if grounded && !wasGrounded {
+ sfx.play(sfx.landThud, cfg.SFXVolume*0.55)
+ stepAccum = 0
+ } else if grounded {
+ moveDist := float32(math.Hypot(float64(playerHeadPos.X-prevHead.X), float64(playerHeadPos.Z-prevHead.Z)))
+ if moveDist > 0.002 {
+ stepAccum += moveDist
+ strideLen := float32(2.35)
+ if rl.IsKeyDown(rl.KeyLeftShift) {
+ strideLen = 3.15
+ }
+ if stepAccum >= strideLen {
+ stepAccum = 0
+ sfx.play(sfx.stepTick, cfg.SFXVolume*0.40)
+ }
+ } else {
+ stepAccum = 1.6
+ }
+ }
+ }
+ wasGrounded = grounded
  } else {
  rl.UpdateCamera(&cam, rl.CameraFree)
  playerHeadPos = cam.Position
@@ -4327,6 +4517,23 @@ func main() {
  }
 
  if ghostActive {
+ for slot := 0; slot < 5 && slot < len(propInv); slot++ {
+ if rl.IsKeyPressed(int32(rl.KeyOne + slot)) {
+ propIdx = slot
+ ghostAnimClip = 0
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.75)
+ netState.addChat(fmt.Sprintf("[BUILD]: Hotbar [%d] -> %s", slot+1, propInv[slot].Name))
+ }
+ }
+ if rl.IsKeyPressed(rl.KeyK) {
+ groundSnap = !groundSnap
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.75)
+ if groundSnap {
+ netState.addChat("[BUILD]: Surface ground-snap ON ([K] to toggle)")
+ } else {
+ netState.addChat("[BUILD]: Surface ground-snap OFF")
+ }
+ }
  if rl.IsKeyPressed(rl.KeyR) {
  ghostXOffset = 0
  ghostZOffset = 0
@@ -4448,6 +4655,7 @@ func main() {
  Scale: ghostScale,
  AnimClip: ghostAnimClip,
  })
+ sfx.play(sfx.propPlace, cfg.SFXVolume*0.85)
  netState.addChat(fmt.Sprintf("[PROP]: Placed %s (%s...)", activeProp.Name, propID[:6]))
  }
 
@@ -4493,6 +4701,14 @@ func main() {
  }
  }
  }
+ if rl.IsKeyPressed(rl.KeyPageUp) {
+ chatScrollOffset += 4
+ } else if rl.IsKeyPressed(rl.KeyPageDown) {
+ chatScrollOffset -= 4
+ if chatScrollOffset < 0 {
+ chatScrollOffset = 0
+ }
+ }
  // Up/Down arrow history recall
  if rl.IsKeyPressed(rl.KeyUp) && len(chatHistory) > 0 {
  if chatHistIdx == len(chatHistory) {
@@ -4514,17 +4730,17 @@ func main() {
  for key := rl.GetCharPressed(); key > 0; key = rl.GetCharPressed() {
  if key >= 32 && key <= 126 && len([]rune(chatInput)) < 240 {
  chatInput += string(rune(key))
- sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
+ sfx.play(sfx.keyClick, cfg.SFXVolume*0.65)
  }
  }
  if (rl.IsKeyPressed(rl.KeyBackspace) || rl.IsKeyPressedRepeat(rl.KeyBackspace)) && len(chatInput) > 0 {
  runes := []rune(chatInput)
  chatInput = string(runes[:len(runes)-1])
- sfx.play(sfx.keyBack, cfg.VoiceVolume*0.65)
+ sfx.play(sfx.keyBack, cfg.SFXVolume*0.65)
  }
  if rl.IsKeyPressed(rl.KeyEnter) {
  if strings.TrimSpace(chatInput) != "" {
- sfx.play(sfx.keySend, cfg.VoiceVolume*0.75)
+ sfx.play(sfx.keySend, cfg.SFXVolume*0.75)
  if len(chatHistory) == 0 || chatHistory[len(chatHistory)-1] != chatInput {
  chatHistory = append(chatHistory, chatInput)
  if len(chatHistory) > 25 {
@@ -4542,7 +4758,7 @@ func main() {
  openLocalFolderOS(avatarsDir)
  netState.addChat("[AVATAR]: Opened " + avatarsDir)
  } else {
- handleChatCommand(chatInput, kp, netState, sfx, hopToWorld, &visitedWorlds, &showRangeRing, &avatarInv, &propInv, &localAvHash, exportsDir, &spawn, playerHeadPos, activeWorld, activeWorld.URL, activeWorld.Manifest.World.Title, worldModel, &cfg, settingsPath, &directory, dirPath)
+ handleChatCommand(chatInput, kp, netState, sfx, hopToWorld, &visitedWorlds, &showRangeRing, &avatarInv, &propInv, &localAvHash, exportsDir, &spawn, &playerHeadPos, &cam, &velY, &waypoints, waypointsPath, &activeWaypointIdx, activeProp, ghostPos, ghostYaw, ghostPitchOffset, ghostRollOffset, ghostScale, ghostAnimClip, loadedModels, loadedAnims, activeWorld, activeWorld.URL, activeWorld.Manifest.World.Title, worldModel, &cfg, settingsPath, &directory, dirPath)
  }
  chatInput = ""
  }
@@ -4637,7 +4853,7 @@ func main() {
  netState.watcherActive = false
  netState.scareFlashAlpha = 0.65
  netState.mu.Unlock()
- sfx.play(sfx.jumpScare, cfg.VoiceVolume)
+ sfx.play(sfx.jumpScare, cfg.SFXVolume)
  netState.addChat("[???]: ...")
  const nSamp = 4800
  burst := make([]float32, nSamp)
@@ -4670,7 +4886,7 @@ func main() {
 
  if time.Now().After(nextHauntDroneAt) {
  nextHauntDroneAt = time.Now().Add(5 * time.Second)
- sfx.play(sfx.hauntDrone, cfg.VoiceVolume*0.85)
+ sfx.play(sfx.hauntDrone, cfg.SFXVolume*0.85)
  const droneSamples = 4096
  drone := make([]float32, droneSamples)
  tBase := rl.GetTime()
@@ -4891,6 +5107,9 @@ func main() {
  if mod, ok := loadedModels[activeProp.Hash]; ok {
  poseModelAnimClip(mod, loadedAnims[activeProp.Hash], ghostAnimClip, 0)
  drawModelEuler(mod, ghostPos, ghostYaw, ghostPitchOffset, ghostRollOffset, ghostScale, rl.Fade(rl.Lime, 0.55))
+ if wireframePreview {
+ rl.DrawModelWiresEx(mod, ghostPos, rl.NewVector3(0, 1, 0), ghostYaw, rl.NewVector3(ghostScale, ghostScale, ghostScale), rl.Gold)
+ }
  }
  rl.DrawCircle3D(ghostPos, 0.5, rl.NewVector3(1, 0, 0), 90, rl.Lime)
  }
@@ -4902,6 +5121,18 @@ func main() {
  hlCol = rl.Gold
  }
  rl.DrawBoundingBox(lookedAt.Box, hlCol)
+ }
+ if wireframePreview {
+ for _, pr := range netState.props {
+ s := pr.Scale
+ if s <= 0 {
+ s = 1.0
+ }
+ rl.DrawBoundingBox(rl.NewBoundingBox(
+ rl.NewVector3(pr.Pos.X-0.55*s, pr.Pos.Y, pr.Pos.Z-0.55*s),
+ rl.NewVector3(pr.Pos.X+0.55*s, pr.Pos.Y+1.10*s, pr.Pos.Z+0.55*s),
+ ), rl.Fade(rl.Gold, 0.55))
+ }
  }
 
  netState.mu.RLock()
@@ -5011,6 +5242,24 @@ func main() {
  label: fmt.Sprintf("SPAWN (%.0fm)", spawnDist),
  isPortal: true,
  })
+ }
+ }
+ if activeWaypointIdx >= 0 && activeWaypointIdx < len(waypoints) {
+ wp := waypoints[activeWaypointIdx]
+ if len(wp.Pos) == 3 {
+ wpPos := rl.NewVector3(wp.Pos[0], wp.Pos[1], wp.Pos[2])
+ rl.DrawCircle3D(rl.NewVector3(wpPos.X, wpPos.Y-1.60, wpPos.Z), 0.75, rl.NewVector3(1, 0, 0), 90, rl.Gold)
+ rl.DrawLine3D(rl.NewVector3(wpPos.X, wpPos.Y-1.60, wpPos.Z), rl.NewVector3(wpPos.X, wpPos.Y+2.4, wpPos.Z), rl.Gold)
+ toWP := rl.Vector3Subtract(wpPos, cam.Position)
+ wpDist := rl.Vector3Length(toWP)
+ if rl.Vector3DotProduct(lookVec, toWP) > 0 {
+ sp := rl.GetWorldToScreen(rl.NewVector3(wpPos.X, wpPos.Y+1.2, wpPos.Z), cam)
+ screenLabels = append(screenLabels, screenLabel{
+ screenPos: sp,
+ label: fmt.Sprintf("MARK [%s] (%.0fm)", wp.Name, wpDist),
+ isPortal: true,
+ })
+ }
  }
  }
  netState.mu.RLock()
@@ -5268,7 +5517,24 @@ func main() {
  }
  }
  if len(wrappedLines) > maxVisLines {
- wrappedLines = wrappedLines[len(wrappedLines)-maxVisLines:]
+ maxOff := len(wrappedLines) - maxVisLines
+ if chatScrollOffset > maxOff {
+ chatScrollOffset = maxOff
+ }
+ endIdx := len(wrappedLines) - chatScrollOffset
+ if endIdx < maxVisLines {
+ endIdx = maxVisLines
+ }
+ if endIdx > len(wrappedLines) {
+ endIdx = len(wrappedLines)
+ }
+ startIdx := endIdx - maxVisLines
+ if startIdx < 0 {
+ startIdx = 0
+ }
+ wrappedLines = wrappedLines[startIdx:endIdx]
+ } else {
+ chatScrollOffset = 0
  }
 
  if cfg.ShowChat && (len(wrappedLines) > 0 || chatActive) {
@@ -5500,7 +5766,7 @@ func main() {
 
  if settingsOpen {
  drawModalBackdrop(sw, sh)
- mw, mh := int32(580), int32(445)
+ mw, mh := int32(580), int32(480)
  mx, my := (sw-mw)/2, (sh-mh)/2
  drawGlassPanel(mx, my, mw, mh, rl.SkyBlue, 246)
  drawUITextShadow("CLIENT SETTINGS (Saved to settings.toml)", mx+24, my+18, 19, rl.SkyBlue)
@@ -5509,6 +5775,7 @@ func main() {
  fmt.Sprintf("Field of View (FOV) : %.0f deg", cfg.FOV),
  fmt.Sprintf("Mouse Sensitivity : %.4f", cfg.MouseSens),
  fmt.Sprintf("Voice Volume : %.0f%%", cfg.VoiceVolume*100),
+ fmt.Sprintf("SFX Volume : %.0f%%", cfg.SFXVolume*100),
  fmt.Sprintf("Ambient Radio Vol : %.0f%%", cfg.AmbientVol*100),
  fmt.Sprintf("3rd-Person Av Scale : %.2fx", cfg.AvatarScale),
  fmt.Sprintf("Mini-Radar HUD : %v", cfg.ShowRadar),
@@ -6197,7 +6464,21 @@ func handleChatCommand(
  localAvHash *string,
  exportsDir string,
  spawn *rl.Vector3,
- curPos rl.Vector3,
+ playerHeadPos *rl.Vector3,
+ cam *rl.Camera3D,
+ velY *float32,
+ waypoints *[]SavedWaypoint,
+ waypointsPath string,
+ activeWaypointIdx *int,
+ activeProp InventoryItem,
+ ghostPos rl.Vector3,
+ ghostYaw float32,
+ ghostPitchOffset float32,
+ ghostRollOffset float32,
+ ghostScale float32,
+ ghostAnimClip int,
+ loadedModels map[string]rl.Model,
+ loadedAnims map[string]*ModelAnimSet,
  activeWorld *LoadedWorld,
  activeWorldURL string,
  activeWorldTitle string,
@@ -6207,9 +6488,10 @@ func handleChatCommand(
  directory *WorldDirectory,
  dirPath string,
 ) {
+ curPos := *playerHeadPos
  input = strings.TrimSpace(input)
  if input == "/help" || input == "/?" || strings.HasPrefix(input, "/help ") {
- ns.addChat("[HELP]: Commands: /help, /debug, /uploadavatar, /openavatars, /clear, /range, /back, /history, /portals, /clearmyprops, /exportworld, /kits, /savekit, /loadkit, /me, /outfit, /nick, /say, /w, /portal, /bookmark, /copykey")
+ ns.addChat("[HELP]: Commands: /help, /ping, /inspect, /array, /mark, /marks, /tp, /delmark, /mutechat, /footsteps, /theme, /uploadavatar, /clear, /range, /back, /portals, /clearmyprops, /exportworld, /kits, /savekit, /loadkit, /me, /outfit, /nick, /say, /w, /portal, /bookmark, /copykey")
  ns.addChat("[HELP ADMIN]: /perf, /haunted, /setspawn, /setmotd, /moveprop, /addportal, /delportal, /clearportals, /setradio, /clearradio, /banfeeds, /federatedbans, /whois, /addadmin, /unban, /kick, /ban, /clearprops")
  ns.addChat("[HELP]: Keys: [F1] Full Help | [I] Inventory | [G]/[Esc] Build | [C] 3P | [F] Walk/Fly | [H] Waypoint | [0-9] Anim Clip | [R] Spawn | [V] Voice")
  return
@@ -6228,6 +6510,223 @@ func handleChatCommand(
  rl.GetFPS(), conn, host, peers, props, asms, avH[:minInt(8, len(avH))], logPath)
  log.Print(diag)
  ns.addChat(diag)
+ return
+ }
+ if input == "/mutechat" {
+ if cfg != nil {
+ cfg.ChatChime = !cfg.ChatChime
+ if settingsPath != "" {
+ saveClientSettings(settingsPath, *cfg)
+ }
+ if cfg.ChatChime {
+ ns.addChat("[AUDIO]: Chat notification chimes ON")
+ } else {
+ ns.addChat("[AUDIO]: Chat notification chimes OFF")
+ }
+ }
+ return
+ }
+ if input == "/footsteps" {
+ if cfg != nil {
+ cfg.FootstepSFX = !cfg.FootstepSFX
+ if settingsPath != "" {
+ saveClientSettings(settingsPath, *cfg)
+ }
+ if cfg.FootstepSFX {
+ ns.addChat("[AUDIO]: Footstep & landing SFX ON")
+ } else {
+ ns.addChat("[AUDIO]: Footstep & landing SFX OFF")
+ }
+ }
+ return
+ }
+ if input == "/marks" || input == "/waypoints" {
+ if waypoints == nil || len(*waypoints) == 0 {
+ ns.addChat("[MARK]: No saved waypoints yet. Use /mark <name> and /tp <name>.")
+ return
+ }
+ for i, w := range *waypoints {
+ if len(w.Pos) == 3 {
+ activeTag := ""
+ if activeWaypointIdx != nil && *activeWaypointIdx == i {
+ activeTag = " [TRACKING]"
+ }
+ ns.addChat(fmt.Sprintf("[MARK #%d]: %s at [%.1f, %.1f, %.1f] (%s)%s", i+1, w.Name, w.Pos[0], w.Pos[1], w.Pos[2], w.WorldURL, activeTag))
+ }
+ }
+ return
+ }
+ if strings.HasPrefix(input, "/mark ") {
+ name := sanitizeDisplayText(strings.TrimSpace(strings.TrimPrefix(input, "/mark ")), 32)
+ if name == "" {
+ ns.addChat("[USAGE]: /mark <waypoint-name>")
+ return
+ }
+ fwd := rl.Vector3Normalize(rl.Vector3Subtract(cam.Target, cam.Position))
+ yawNow := float32(math.Atan2(float64(fwd.X), float64(fwd.Z)) * (180.0 / math.Pi))
+ entry := SavedWaypoint{
+ Name: name,
+ WorldURL: activeWorldURL,
+ Pos: []float32{curPos.X, curPos.Y, curPos.Z},
+ Yaw: yawNow,
+ }
+ updated := false
+ for i := range *waypoints {
+ if strings.EqualFold((*waypoints)[i].Name, name) && normalizeWorldURL((*waypoints)[i].WorldURL) == normalizeWorldURL(activeWorldURL) {
+ (*waypoints)[i] = entry
+ *activeWaypointIdx = i
+ updated = true
+ break
+ }
+ }
+ if !updated {
+ *waypoints = append(*waypoints, entry)
+ *activeWaypointIdx = len(*waypoints) - 1
+ }
+ saveWaypointsTOML(waypointsPath, *waypoints)
+ ns.addChat(fmt.Sprintf("[MARK]: Saved & tracking waypoint %q at [%.2f, %.2f, %.2f] (/tp %s)", name, curPos.X, curPos.Y, curPos.Z, name))
+ return
+ }
+ if strings.HasPrefix(input, "/delmark ") {
+ name := strings.TrimSpace(strings.TrimPrefix(input, "/delmark "))
+ for i, w := range *waypoints {
+ if strings.EqualFold(w.Name, name) {
+ *waypoints = append((*waypoints)[:i], (*waypoints)[i+1:]...)
+ *activeWaypointIdx = -1
+ saveWaypointsTOML(waypointsPath, *waypoints)
+ ns.addChat("[MARK]: Deleted waypoint " + w.Name)
+ return
+ }
+ }
+ ns.addChat("[MARK]: No waypoint matching " + name)
+ return
+ }
+ if strings.HasPrefix(input, "/tp ") {
+ name := strings.TrimSpace(strings.TrimPrefix(input, "/tp "))
+ for i, w := range *waypoints {
+ if strings.EqualFold(w.Name, name) && len(w.Pos) == 3 {
+ if normalizeWorldURL(w.WorldURL) != normalizeWorldURL(activeWorldURL) && w.WorldURL != "" {
+ hopFn(w.WorldURL, true)
+ }
+ dest := safeSpawnPosition(worldModel, rl.NewVector3(w.Pos[0], w.Pos[1], w.Pos[2]))
+ *playerHeadPos = dest
+ cam.Position = dest
+ radYaw := float64(w.Yaw) * math.Pi / 180.0
+ cam.Target = rl.NewVector3(dest.X+float32(math.Sin(radYaw)), dest.Y, dest.Z+float32(math.Cos(radYaw)))
+ *velY = 0
+ *activeWaypointIdx = i
+ sfx.play(sfx.portalWarp, cfg.SFXVolume*0.75)
+ ns.addChat(fmt.Sprintf("[TP]: Warped to waypoint %q [%.1f, %.1f, %.1f]", w.Name, dest.X, dest.Y, dest.Z))
+ return
+ }
+ }
+ ns.addChat("[TP]: Waypoint not found. Use /marks to list saved waypoints.")
+ return
+ }
+ if strings.HasPrefix(input, "/array ") {
+ if activeProp.Hash == "" {
+ ns.addChat("[ARRAY ERR]: Select a prop in Inventory [I] first.")
+ return
+ }
+ if activeWorld != nil && activeWorld.Manifest.Rules.PlacementMode == "forbid" {
+ ns.addChat("[ARRAY ERR]: Prop placement is forbidden in this world.")
+ return
+ }
+ var count int
+ var dx, dy, dz float32
+ if _, err := fmt.Sscanf(strings.TrimPrefix(input, "/array "), "%d %f %f %f", &count, &dx, &dy, &dz); err != nil || count < 2 || count > 24 {
+ ns.addChat("[USAGE]: /array <count 2..24> <dx> <dy> <dz> (e.g. /array 5 1.5 0 0)")
+ return
+ }
+ for step := 0; step < count; step++ {
+ idBytes := make([]byte, 8)
+ _, _ = rand.Read(idBytes)
+ pid := hex.EncodeToString(idBytes)
+ p := rl.NewVector3(
+ ghostPos.X+dx*float32(step),
+ ghostPos.Y+dy*float32(step),
+ ghostPos.Z+dz*float32(step),
+ )
+ ns.mu.Lock()
+ ns.props[pid] = &WorldProp{
+ PropID: pid,
+ Owner: kp.PubHex(),
+ Hash: activeProp.Hash,
+ Pos: p,
+ Yaw: ghostYaw,
+ Pitch: ghostPitchOffset,
+ Roll: ghostRollOffset,
+ Scale: ghostScale,
+ AnimClip: ghostAnimClip,
+ }
+ ns.mu.Unlock()
+ _ = ns.sendJSON(WireMsg{
+ Type: "PROP_SPAWN",
+ PropID: pid,
+ Hash: activeProp.Hash,
+ Pos: []float32{p.X, p.Y, p.Z},
+ Yaw: ghostYaw,
+ Pitch: ghostPitchOffset,
+ Roll: ghostRollOffset,
+ Scale: ghostScale,
+ AnimClip: ghostAnimClip,
+ })
+ }
+ sfx.play(sfx.propPlace, cfg.SFXVolume*0.9)
+ ns.addChat(fmt.Sprintf("[ARRAY]: Placed %d copies of %s along [%.2f, %.2f, %.2f]", count, activeProp.Name, dx, dy, dz))
+ return
+ }
+ if input == "/inspect" {
+ fwd := rl.Vector3Normalize(rl.Vector3Subtract(cam.Target, cam.Position))
+ lookRay := rl.NewRay(cam.Position, fwd)
+ bestD := float32(10.0)
+ var hitProp *WorldProp
+ ns.mu.RLock()
+ for _, pr := range ns.props {
+ rad := float32(0.55)
+ if pr.Scale > 0 {
+ rad *= pr.Scale
+ }
+ box := rl.NewBoundingBox(
+ rl.NewVector3(pr.Pos.X-rad, pr.Pos.Y, pr.Pos.Z-rad),
+ rl.NewVector3(pr.Pos.X+rad, pr.Pos.Y+rad*2.0, pr.Pos.Z+rad),
+ )
+ h := rl.GetRayCollisionBox(lookRay, box)
+ if h.Hit && h.Distance < bestD {
+ bestD = h.Distance
+ cp := *pr
+ hitProp = &cp
+ }
+ }
+ ns.mu.RUnlock()
+ if hitProp == nil {
+ ns.addChat("[INSPECT]: Look directly at a prop within 10m and run /inspect.")
+ return
+ }
+ verts := 0
+ clips := 0
+ if m, ok := loadedModels[hitProp.Hash]; ok {
+ verts = modelTotalVerts(m)
+ }
+ if a, ok := loadedAnims[hitProp.Hash]; ok {
+ clips = len(a.Anims)
+ }
+ ns.addChat(fmt.Sprintf("[INSPECT]: prop=%s hash=%s.. verts=%d clips=%d scale=%.2f pos=[%.2f, %.2f, %.2f]",
+ hitProp.PropID[:minInt(8, len(hitProp.PropID))], hitProp.Hash[:16], verts, clips, hitProp.Scale, hitProp.Pos.X, hitProp.Pos.Y, hitProp.Pos.Z))
+ return
+ }
+ if input == "/ping" {
+ ns.mu.RLock()
+ conn := ns.connected
+ host := ns.relayHost
+ ns.mu.RUnlock()
+ if !conn {
+ ns.addChat("[PING]: Relay offline.")
+ } else if rtt := lastPongRTT.Load(); rtt > 0 {
+ ns.addChat(fmt.Sprintf("[PING]: Relay %s RTT = %dms", host, rtt))
+ } else {
+ ns.addChat(fmt.Sprintf("[PING]: Connected to %s (awaiting pong sample)", host))
+ }
  return
  }
  if input == "/range" {
@@ -6421,7 +6920,7 @@ func handleChatCommand(
  ns.voiceQueue = append(ns.voiceQueue, burst)
  }
  ns.mu.Unlock()
- sfx.play(sfx.jumpScare, cfg.VoiceVolume)
+ sfx.play(sfx.jumpScare, cfg.SFXVolume)
  ns.addChat("[JUMPSCARE]: Triggered jump scare burst & haunted override!")
  return
  }
@@ -6453,8 +6952,12 @@ func handleChatCommand(
  if cfg != nil && settingsPath != "" {
  cfg.Theme = arg
  saveClientSettings(settingsPath, *cfg)
+ thPath := filepath.Join(filepath.Dir(settingsPath), "theme.toml")
+ _ = os.Remove(thPath)
+ applied := loadOrInitUITheme(thPath, arg)
+ setCurrentTheme(applied)
  }
- ns.addChat("[THEME]: Selected preset " + arg + " (reopen/restart or edit theme.toml to customize RGBA hex values)")
+ ns.addChat("[THEME]: Applied preset " + arg + " immediately (saved to settings.toml & theme.toml)")
  return
  }
  if input == "/emojis" {
@@ -7596,6 +8099,7 @@ func runRelaySession(ctx context.Context, conn *websocket.Conn, relayHost string
  } else {
  ns.addChat(fmt.Sprintf("[%s%s]: %s", prefix, label, msg.Text))
  }
+ ns.chatAlertPending.Store(true)
 
  case "LEAVE":
  ns.mu.Lock()
@@ -7643,6 +8147,7 @@ func handleTransferWhisper(ns *NetState, msg WireMsg) {
  })
  ns.mu.Unlock()
  ns.addChat(fmt.Sprintf("[TRANSFER]: %s offered %s (%s) — press [Y] to accept or [N] to decline!", senderNick, safeName, kind))
+ ns.chatAlertPending.Store(true)
 
  case "ACCEPT":
  ns.mu.Lock()

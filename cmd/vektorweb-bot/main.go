@@ -48,6 +48,9 @@ type BotConfig struct {
  Speed float64 `json:"speed"`
  Anchor [3]float64 `json:"anchor"`
  Waypoints [][]float64 `json:"waypoints,omitempty"`
+ WaypointLines []string `json:"waypoint_lines,omitempty"`
+ VendorMode bool `json:"vendor_mode,omitempty"`
+ VendorResale bool `json:"vendor_resale,omitempty"`
  Prop *BotPropConfig `json:"prop,omitempty"`
  Greet string `json:"greet"`
  GreetPeers bool `json:"greet_peers"`
@@ -57,7 +60,7 @@ type BotConfig struct {
  Say string `json:"say"`
  SayEverySec int `json:"say_every_sec"`
  ReplyChannel string `json:"reply_channel"` // auto | global | proximity
-	HauntForce     bool           `json:"haunt_force"`
+ HauntForce bool `json:"haunt_force"`
  LateStartHour int `json:"late_start_hour"`
  LateEndHour int `json:"late_end_hour"`
  LatePrompt string `json:"late_prompt"`
@@ -241,13 +244,13 @@ func effectiveSystemPrompt(cfg BotConfig, now time.Time) string {
  }
  h := now.Hour()
  inWindow := cfg.HauntForce
-	if !inWindow {
-		if cfg.LateStartHour <= cfg.LateEndHour {
-			inWindow = h >= cfg.LateStartHour && h < cfg.LateEndHour
-		} else {
-			inWindow = h >= cfg.LateStartHour || h < cfg.LateEndHour
-		}
-	}
+ if !inWindow {
+ if cfg.LateStartHour <= cfg.LateEndHour {
+ inWindow = h >= cfg.LateStartHour && h < cfg.LateEndHour
+ } else {
+ inWindow = h >= cfg.LateStartHour || h < cfg.LateEndHour
+ }
+ }
  if inWindow {
  return base + " " + strings.TrimSpace(cfg.LatePrompt)
  }
@@ -338,7 +341,7 @@ func main() {
  llmFlag := flag.String("llm", "", "Override config llm_url (e.g. http://127.0.0.1:8080)")
  modelFlag := flag.String("model", "", "Override config llm_model")
  modeFlag := flag.String("mode", "", "Override config mode (orbit | idle | pace | patrol)")
-	hauntForceFlag := flag.Bool("haunt-force", false, "Force bot haunted glitch behavior immediately for testing")
+ hauntForceFlag := flag.Bool("haunt-force", false, "Force bot haunted glitch behavior immediately for testing")
  flag.Parse()
 
  log.SetFlags(log.Ldate | log.Ltime | log.Lmicroseconds)
@@ -373,9 +376,9 @@ func main() {
  if strings.TrimSpace(*modeFlag) != "" {
  c.Mode = strings.TrimSpace(*modeFlag)
  }
-		if *hauntForceFlag {
-			c.HauntForce = true
-		}
+ if *hauntForceFlag {
+ c.HauntForce = true
+ }
  normalizeBotConfig(&c)
  return c
  }
@@ -671,9 +674,9 @@ func runBotSession(
  hauntWarned := false
  nextCrypticAt := time.Now().Add(12 * time.Second)
  isBotHauntedNow := func() bool {
-		if getCfg().HauntForce {
-			return true
-		}
+ if getCfg().HauntForce {
+ return true
+ }
  hauntMu.RLock()
  en, fcd, sh, eh := serverHaunted, hauntForced, hauntStartH, hauntEndH
  hauntMu.RUnlock()
@@ -703,6 +706,8 @@ func runBotSession(
  }
  var peerPosMu sync.RWMutex
  peerPosMap := make(map[string]peerPoseEntry)
+ lastPatrolIdx := -1
+ var lastTourLineAt time.Time
  // Movement & state broadcast loop (~20 Hz)
  go func() {
  ticker := time.NewTicker(50 * time.Millisecond)
@@ -743,6 +748,17 @@ func runBotSession(
  y = float32(wpA[1]) + (float32(wpB[1])-float32(wpA[1]))*frac
  z = float32(wpA[2]) + (float32(wpB[2])-float32(wpA[2]))*frac
  yaw = float32(math.Atan2(wpB[0]-wpA[0], wpB[2]-wpA[2]) * 180.0 / math.Pi)
+ if idxA != lastPatrolIdx && idxA < len(cNow.WaypointLines) && strings.TrimSpace(cNow.WaypointLines[idxA]) != "" {
+ lastPatrolIdx = idxA
+ if time.Since(lastTourLineAt) >= 8*time.Second {
+ lastTourLineAt = time.Now()
+ sendFrame(conn, botWireMsg{
+ Type: "CHAT",
+ Channel: "proximity",
+ Text: strings.TrimSpace(cNow.WaypointLines[idxA]),
+ })
+ }
+ }
  }
  }
  default: // "orbit"
@@ -971,6 +987,52 @@ func runBotSession(
  txt := strings.TrimSpace(m.Text)
  if txt == "" || strings.HasPrefix(txt, "/") || strings.HasPrefix(txt, "VWXFER:") {
  continue
+ }
+ if m.Channel == "whisper" && cNow.VendorMode && isValidHex64(m.PubKey) {
+ lowQ := strings.ToLower(txt)
+ if strings.Contains(lowQ, "catalog") || strings.Contains(lowQ, "items") || strings.Contains(lowQ, "shop") {
+ if propHash != "" && len(propBytes) > 0 {
+ sendFrame(conn, botWireMsg{
+ Type: "CHAT",
+ Channel: "whisper",
+ TargetPub: m.PubKey,
+ Text: fmt.Sprintf("Showcase item available: %s (sha256:%s..). Whisper 'trade' to receive a key-signed transfer offer!", func() string { if cNow.Prop != nil { return filepath.Base(cNow.Prop.Avatar) }; return "prop.glb" }(), propHash[:12]),
+ })
+ } else {
+ sendFrame(conn, botWireMsg{
+ Type: "CHAT",
+ Channel: "whisper",
+ TargetPub: m.PubKey,
+ Text: "No showcase prop loaded right now.",
+ })
+ }
+ continue
+ }
+ if strings.Contains(lowQ, "trade") || strings.Contains(lowQ, "buy") || strings.Contains(lowQ, "send") {
+ if propHash != "" && len(propBytes) > 0 {
+ if lic, lErr := kp.MintAssetLicense(propHash, strings.ToLower(m.PubKey), cNow.VendorResale); lErr == nil {
+ var tb [8]byte
+ _, _ = crand.Read(tb[:])
+ offerObj := map[string]any{
+ "action": "OFFER",
+ "transfer_id": "botxfer_" + hex.EncodeToString(tb[:]),
+ "asset_kind": "prop",
+ "file_name": func() string { if cNow.Prop != nil { return filepath.Base(cNow.Prop.Avatar) }; return "prop.glb" }(),
+ "hash": propHash,
+ "license": lic,
+ }
+ if ob, jErr := json.Marshal(offerObj); jErr == nil {
+ sendFrame(conn, botWireMsg{
+ Type: "CHAT",
+ Channel: "whisper",
+ TargetPub: m.PubKey,
+ Text: "VWXFER:" + string(ob),
+ })
+ continue
+ }
+ }
+ }
+ }
  }
  if strings.HasPrefix(txt, "* ") && rand.Intn(2) == 0 {
  lowAct := strings.ToLower(txt)
