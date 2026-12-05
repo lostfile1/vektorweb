@@ -663,6 +663,194 @@ func (a *AmbientRadioPlayer) Start(streamURL string, vol float32) (string, bool)
  return clean, true
 }
 
+
+type SynthSFXBank struct {
+ ready bool
+ keyClick rl.Sound
+ keyBack rl.Sound
+ keySend rl.Sound
+ portalWarp rl.Sound
+ hauntDrone rl.Sound
+ jumpScare rl.Sound
+}
+
+func encodePCM16WAV(samples []int16, sampleRate int) []byte {
+ dataBytes := len(samples) * 2
+ totalSize := 44 + dataBytes
+ buf := make([]byte, totalSize)
+ copy(buf[0:4], "RIFF")
+ binary.LittleEndian.PutUint32(buf[4:8], uint32(36+dataBytes))
+ copy(buf[8:12], "WAVE")
+ copy(buf[12:16], "fmt ")
+ binary.LittleEndian.PutUint32(buf[16:20], 16)
+ binary.LittleEndian.PutUint16(buf[20:22], 1) // PCM
+ binary.LittleEndian.PutUint16(buf[22:24], 1) // Mono
+ binary.LittleEndian.PutUint32(buf[24:28], uint32(sampleRate))
+ binary.LittleEndian.PutUint32(buf[28:32], uint32(sampleRate*2))
+ binary.LittleEndian.PutUint16(buf[32:34], 2)
+ binary.LittleEndian.PutUint16(buf[34:36], 16)
+ copy(buf[36:40], "data")
+ binary.LittleEndian.PutUint32(buf[40:44], uint32(dataBytes))
+ for i, s := range samples {
+ binary.LittleEndian.PutUint16(buf[44+i*2:], uint16(s))
+ }
+ return buf
+}
+
+func loadSynthWAVSound(samples []int16, sampleRate int) rl.Sound {
+ wavBytes := encodePCM16WAV(samples, sampleRate)
+ w := rl.LoadWaveFromMemory(".wav", wavBytes, int32(len(wavBytes)))
+ snd := rl.LoadSoundFromWave(w)
+ rl.UnloadWave(w)
+ return snd
+}
+
+func initSynthSFXBank() *SynthSFXBank {
+ bank := &SynthSFXBank{}
+ if !rl.IsAudioDeviceReady() {
+ return bank
+ }
+ const sr = 22050
+
+ // 1. Mechanical key click (28ms crisp tactile thock + transient click)
+ {
+ n := sr * 28 / 1000
+ pcm := make([]int16, n)
+ var seed uint32 = 1337
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ env := math.Exp(-t * 145.0)
+ seed = seed*1664525 + 1013904223
+ noise := (float64(seed>>16)/32768.0 - 1.0) * 0.45
+ tone := math.Sin(2.0*math.Pi*1450.0*t)*0.40 + math.Sin(2.0*math.Pi*320.0*t)*0.35
+ v := (noise + tone) * env * 0.55
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.keyClick = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 2. Backspace / delete key thud (34ms lower pitch)
+ {
+ n := sr * 34 / 1000
+ pcm := make([]int16, n)
+ var seed uint32 = 4242
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ env := math.Exp(-t * 115.0)
+ seed = seed*1664525 + 1013904223
+ noise := (float64(seed>>16)/32768.0 - 1.0) * 0.35
+ tone := math.Sin(2.0*math.Pi*240.0*t)*0.55 + math.Sin(2.0*math.Pi*620.0*t)*0.25
+ v := (noise + tone) * env * 0.55
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.keyBack = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 3. Chat send / terminal chime (110ms clean dual-tone sci-fi blip)
+ {
+ n := sr * 110 / 1000
+ pcm := make([]int16, n)
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ freq := 660.0
+ if t > 0.045 {
+ freq = 990.0
+ }
+ env := math.Sin(math.Min(1.0, t/0.008)*math.Pi*0.5) * math.Exp(-t*22.0)
+ v := (math.Sin(2.0*math.Pi*freq*t)*0.55 + math.Sin(2.0*math.Pi*freq*1.5*t)*0.20) * env * 0.65
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.keySend = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 4. Portal warp whoosh & harmonic shimmer (650ms)
+ {
+ n := sr * 650 / 1000
+ pcm := make([]int16, n)
+ var seed uint32 = 9001
+ phase1, phase2 := 0.0, 0.0
+ for i := 0; i < n; i++ {
+ prog := float64(i) / float64(n)
+ env := math.Sin(math.Min(1.0, prog/0.12)*math.Pi*0.5) * math.Pow(1.0-prog, 1.35)
+ f1 := 140.0 + 480.0*math.Sin(prog*math.Pi)
+ f2 := 280.0 + 760.0*prog
+ phase1 += 2.0 * math.Pi * f1 / float64(sr)
+ phase2 += 2.0 * math.Pi * f2 / float64(sr)
+ seed = seed*1664525 + 1013904223
+ shimmer := (float64(seed>>16)/32768.0 - 1.0) * 0.18 * math.Sin(prog*math.Pi)
+ v := (math.Sin(phase1)*0.45 + math.Sin(phase2)*0.30 + shimmer) * env * 0.85
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.portalWarp = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 5. Haunted low-frequency pulsing drone (1.4s)
+ {
+ n := sr * 1400 / 1000
+ pcm := make([]int16, n)
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ prog := float64(i) / float64(n)
+ env := math.Sin(math.Min(1.0, prog/0.15)*math.Pi*0.5) * math.Sin(math.Min(1.0, (1.0-prog)/0.20)*math.Pi*0.5)
+ pulse := 0.55 + 0.45*math.Sin(2.0*math.Pi*2.2*t)
+ f1 := math.Sin(2.0 * math.Pi * 73.4 * t)
+ f2 := math.Sin(2.0 * math.Pi * 110.0 * t)
+ f3 := math.Sin(2.0 * math.Pi * 146.8 * t)
+ v := (0.45*f1 + 0.30*f2 + 0.20*f3) * pulse * env * 0.90
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.hauntDrone = loadSynthWAVSound(pcm, sr)
+ }
+
+ // 6. Jump scare sub-bass + dissonant shriek + static burst (550ms)
+ {
+ n := sr * 550 / 1000
+ pcm := make([]int16, n)
+ var seed uint32 = 77777
+ for i := 0; i < n; i++ {
+ t := float64(i) / float64(sr)
+ prog := float64(i) / float64(n)
+ env := math.Pow(1.0-prog, 0.85)
+ seed = seed*1664525 + 1013904223
+ rnd := (float64(seed>>16)/32768.0 - 1.0) * 0.48
+ sub := math.Sin(2.0*math.Pi*62.0*t) * 0.50
+ screech := math.Sin(2.0*math.Pi*(440.0+190.0*math.Sin(t*55.0))*t) * 0.35
+ v := (sub + screech + rnd) * env * 0.95
+ pcm[i] = int16(clampFloat32(float32(v), -1.0, 1.0) * 32767.0)
+ }
+ bank.jumpScare = loadSynthWAVSound(pcm, sr)
+ }
+
+ bank.ready = true
+ return bank
+}
+
+func (b *SynthSFXBank) Unload() {
+ if b == nil || !b.ready {
+ return
+ }
+ rl.UnloadSound(b.keyClick)
+ rl.UnloadSound(b.keyBack)
+ rl.UnloadSound(b.keySend)
+ rl.UnloadSound(b.portalWarp)
+ rl.UnloadSound(b.hauntDrone)
+ rl.UnloadSound(b.jumpScare)
+ b.ready = false
+}
+
+func (b *SynthSFXBank) play(snd rl.Sound, vol float32) {
+ if b == nil || !b.ready || !rl.IsAudioDeviceReady() || snd.FrameCount == 0 {
+ return
+ }
+ if vol <= 0.01 {
+ vol = 0.85
+ } else if vol > 1.0 {
+ vol = 1.0
+ }
+ rl.SetSoundVolume(snd, vol)
+ rl.PlaySound(snd)
+}
+
 type RayTarget struct {
  Kind string // "prop" | "peer"
  ID string // propID or peer PubKey
@@ -2310,9 +2498,17 @@ func main() {
 
  rl.InitAudioDevice()
  defer rl.CloseAudioDevice()
+ if rl.IsAudioDeviceReady() {
+ rl.SetMasterVolume(1.0)
+ }
+ sfx := initSynthSFXBank()
+ defer sfx.Unload()
  rl.SetAudioStreamBufferSizeDefault(1024)
  voiceStream := rl.LoadAudioStream(16000, 16, 1)
+ if rl.IsAudioDeviceReady() {
+ rl.SetAudioStreamVolume(voiceStream, 1.0)
  rl.PlayAudioStream(voiceStream)
+ }
  defer rl.UnloadAudioStream(voiceStream)
 
  var pttMu sync.Mutex
@@ -2407,6 +2603,7 @@ func main() {
  visitedWorlds := []string{activeWorld.URL}
  var hopToWorld func(targetURL string, recordHistory bool)
  hopToWorld = func(targetURL string, recordHistory bool) {
+ sfx.play(sfx.portalWarp, cfg.VoiceVolume)
  targetURL = normalizeWorldURL(targetURL)
  prevURL := activeWorld.URL
  netState.addChat("[PORTAL]: Loading " + targetURL + " ...")
@@ -3089,11 +3286,18 @@ func main() {
  }
 
  if rl.IsAudioDeviceReady() && rl.IsAudioStreamProcessed(voiceStream) {
+ const streamChunk = 1024
  netState.mu.Lock()
  var samples []float32
  if len(netState.voiceQueue) > 0 {
- samples = netState.voiceQueue[0]
+ head := netState.voiceQueue[0]
+ if len(head) <= streamChunk {
+ samples = head
  netState.voiceQueue = netState.voiceQueue[1:]
+ } else {
+ samples = head[:streamChunk]
+ netState.voiceQueue[0] = head[streamChunk:]
+ }
  }
  netState.mu.Unlock()
 
@@ -3102,9 +3306,9 @@ func main() {
  if vol <= 0.01 {
  vol = 1.0
  }
- pcm16 := make([]int16, len(samples))
- for i, f := range samples {
- s := float64(f) * float64(vol)
+ pcm16 := make([]int16, streamChunk)
+ for i := 0; i < len(samples) && i < streamChunk; i++ {
+ s := float64(samples[i]) * float64(vol)
  if s > 1.0 {
  s = 1.0
  } else if s < -1.0 {
@@ -3685,11 +3889,13 @@ func main() {
  for key := rl.GetCharPressed(); key > 0; key = rl.GetCharPressed() {
  if key >= 32 && key <= 126 && len(dirConnectInput) < 200 {
  dirConnectInput += string(rune(key))
+ sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
  }
  }
  if (rl.IsKeyPressed(rl.KeyBackspace) || rl.IsKeyPressedRepeat(rl.KeyBackspace)) && len(dirConnectInput) > 0 {
  runes := []rune(dirConnectInput)
  dirConnectInput = string(runes[:len(runes)-1])
+ sfx.play(sfx.keyBack, cfg.VoiceVolume*0.65)
  }
  if rl.IsKeyPressed(rl.KeyEnter) {
  rawEntry := strings.TrimSpace(dirConnectInput)
@@ -3798,11 +4004,13 @@ func main() {
  chatActive = true
  chatHistIdx = len(chatHistory)
  chatDraft = ""
+ sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
  } else if rl.IsKeyPressed(rl.KeySlash) {
  chatActive = true
  chatInput = "/"
  chatHistIdx = len(chatHistory)
  chatDraft = "/"
+ sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
  } else {
  if rl.IsKeyPressed(rl.KeyF) {
  walkMode = !walkMode
@@ -3888,15 +4096,18 @@ func main() {
  burst := make([]float32, nSamp)
  for i := 0; i < nSamp; i++ {
  env := float32(1.0 - float64(i)/float64(nSamp))
- sub := float32(math.Sin(float64(i)*2.0*math.Pi*58.0/16000.0)) * 0.55
- rnd := float32(((i*1103515245+12345)%65536)-32768) / 32768.0 * 0.45
- burst[i] = clampFloat32((sub+rnd)*env*1.4, -1.0, 1.0)
+ sub := float32(math.Sin(float64(i)*2.0*math.Pi*62.0/16000.0)) * 0.45
+ mid := float32(math.Sin(float64(i)*2.0*math.Pi*165.0/16000.0)) * 0.30
+ rnd := float32(((i*1103515245+12345)%65536)-32768) / 32768.0 * 0.40
+ _ = mid
+ burst[i] = clampFloat32((sub+mid+rnd)*env*1.35, -1.0, 1.0)
  }
  if len(netState.voiceQueue) < 16 {
  netState.voiceQueue = append(netState.voiceQueue, burst)
  }
  netState.mu.Unlock()
- netState.addChat("[JUMPSCARE]: [???] lunged right in front of you!")
+ sfx.play(sfx.jumpScare, cfg.VoiceVolume)
+ netState.addChat(fmt.Sprintf("[JUMPSCARE]: [???] lunged in front! (audioReady=%v sfxReady=%v vol=%.2f)", rl.IsAudioDeviceReady(), sfx.ready, cfg.VoiceVolume))
  }
  if rl.IsKeyPressed(rl.KeyF5) && !ghostActive {
  overPos := rl.NewVector3(spawn.X, spawn.Y+14.0, spawn.Z+14.0)
@@ -4303,14 +4514,17 @@ func main() {
  for key := rl.GetCharPressed(); key > 0; key = rl.GetCharPressed() {
  if key >= 32 && key <= 126 && len([]rune(chatInput)) < 240 {
  chatInput += string(rune(key))
+ sfx.play(sfx.keyClick, cfg.VoiceVolume*0.65)
  }
  }
  if (rl.IsKeyPressed(rl.KeyBackspace) || rl.IsKeyPressedRepeat(rl.KeyBackspace)) && len(chatInput) > 0 {
  runes := []rune(chatInput)
  chatInput = string(runes[:len(runes)-1])
+ sfx.play(sfx.keyBack, cfg.VoiceVolume*0.65)
  }
  if rl.IsKeyPressed(rl.KeyEnter) {
  if strings.TrimSpace(chatInput) != "" {
+ sfx.play(sfx.keySend, cfg.VoiceVolume*0.75)
  if len(chatHistory) == 0 || chatHistory[len(chatHistory)-1] != chatInput {
  chatHistory = append(chatHistory, chatInput)
  if len(chatHistory) > 25 {
@@ -4328,7 +4542,7 @@ func main() {
  openLocalFolderOS(avatarsDir)
  netState.addChat("[AVATAR]: Opened " + avatarsDir)
  } else {
- handleChatCommand(chatInput, kp, netState, hopToWorld, &visitedWorlds, &showRangeRing, &avatarInv, &propInv, &localAvHash, exportsDir, &spawn, playerHeadPos, activeWorld, activeWorld.URL, activeWorld.Manifest.World.Title, worldModel, &cfg, settingsPath, &directory, dirPath)
+ handleChatCommand(chatInput, kp, netState, sfx, hopToWorld, &visitedWorlds, &showRangeRing, &avatarInv, &propInv, &localAvHash, exportsDir, &spawn, playerHeadPos, activeWorld, activeWorld.URL, activeWorld.Manifest.World.Title, worldModel, &cfg, settingsPath, &directory, dirPath)
  }
  chatInput = ""
  }
@@ -4423,6 +4637,7 @@ func main() {
  netState.watcherActive = false
  netState.scareFlashAlpha = 0.65
  netState.mu.Unlock()
+ sfx.play(sfx.jumpScare, cfg.VoiceVolume)
  netState.addChat("[???]: ...")
  const nSamp = 4800
  burst := make([]float32, nSamp)
@@ -4455,6 +4670,7 @@ func main() {
 
  if time.Now().After(nextHauntDroneAt) {
  nextHauntDroneAt = time.Now().Add(5 * time.Second)
+ sfx.play(sfx.hauntDrone, cfg.VoiceVolume*0.85)
  const droneSamples = 4096
  drone := make([]float32, droneSamples)
  tBase := rl.GetTime()
@@ -4464,8 +4680,8 @@ func main() {
  if i > droneSamples-512 {
  env *= float32(droneSamples-i) / 512.0
  }
- f1 := math.Sin(2.0 * math.Pi * 63.5 * t)
- f2 := math.Sin(2.0 * math.Pi * 95.2 * t)
+ f1 := math.Sin(2.0 * math.Pi * 72.0 * t)
+ f2 := math.Sin(2.0 * math.Pi * 144.0 * t)
  pulse := 0.5 + 0.5*math.Sin(2.0*math.Pi*0.65*t)
  drone[i] = clampFloat32(float32((0.42*f1+0.24*f2)*pulse)*env, -1.0, 1.0)
  }
@@ -5972,6 +6188,7 @@ func handleChatCommand(
  input string,
  kp *identity.Keypair,
  ns *NetState,
+ sfx *SynthSFXBank,
  hopFn func(string, bool),
  visitedWorlds *[]string,
  showRangeRing *bool,
@@ -6204,6 +6421,7 @@ func handleChatCommand(
  ns.voiceQueue = append(ns.voiceQueue, burst)
  }
  ns.mu.Unlock()
+ sfx.play(sfx.jumpScare, cfg.VoiceVolume)
  ns.addChat("[JUMPSCARE]: Triggered jump scare burst & haunted override!")
  return
  }
