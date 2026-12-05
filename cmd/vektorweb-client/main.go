@@ -4974,7 +4974,12 @@ func main() {
  var screenLabels []screenLabel
 
  rl.BeginDrawing()
- rl.ClearBackground(activeTheme.BgClearCol)
+ curTh, hasTh := getCurrentTheme()
+ bgCol := activeTheme.BgClearCol
+ if hasTh {
+ bgCol = curTh.BgClearCol
+ }
+ rl.ClearBackground(bgCol)
 
  rl.BeginMode3D(cam)
  rl.DrawGrid(32, 1.0)
@@ -5418,12 +5423,20 @@ func main() {
  if buildLine != "" {
  hudH += 24
  }
- drawGlassPanel(12, 12, hudW, hudH, rl.NewColor(56, 189, 248, 255), 222)
+ hudAccent := rl.NewColor(56, 189, 248, 255)
+ hudText := rl.RayWhite
+ hudMuted := rl.LightGray
+ if hasTh {
+ hudAccent = curTh.AccentCol
+ hudText = curTh.TextCol
+ hudMuted = curTh.MutedCol
+ }
+ drawGlassPanel(12, 12, hudW, hudH, hudAccent, 222)
 
  rl.BeginScissorMode(14, 14, hudW-4, hudH-4)
  rl.DrawCircle(26, 27, 5, connDot)
- drawUITextShadow(truncateToWidth(headerLine, 17, hudW-38), 38, 18, 17, rl.RayWhite)
- drawUIText(truncateToWidth(statsLine, 16, hudW-22), 22, 44, 16, rl.LightGray)
+ drawUITextShadow(truncateToWidth(headerLine, 17, hudW-38), 38, 18, 17, hudText)
+ drawUIText(truncateToWidth(statsLine, 16, hudW-22), 22, 44, 16, hudMuted)
 
  nextHudY := int32(68)
  if luaHUD != "" {
@@ -5550,19 +5563,33 @@ func main() {
  panelY := sh - 46 - panelH
 
  bgAlpha := uint8(196)
+ chatPanelCol := rl.NewColor(13, 17, 27, bgAlpha)
+ chatHdrCol := rl.NewColor(20, 28, 44, 240)
  borderCol := rl.NewColor(62, 82, 118, 200)
+ chatHdrText := rl.NewColor(125, 211, 252, 255)
+ if hasTh {
+ chatPanelCol = rl.NewColor(curTh.PanelCol.R, curTh.PanelCol.G, curTh.PanelCol.B, bgAlpha)
+ chatHdrCol = curTh.PanelCol
+ borderCol = curTh.BorderCol
+ chatHdrText = curTh.AccentCol
+ }
  if chatActive {
  bgAlpha = 232
+ if hasTh {
+ chatPanelCol = rl.NewColor(curTh.PanelCol.R, curTh.PanelCol.G, curTh.PanelCol.B, bgAlpha)
+ borderCol = curTh.AccentCol
+ } else {
  borderCol = rl.NewColor(56, 189, 248, 235)
  }
+ }
  chatRec := rl.NewRectangle(float32(chatX), float32(panelY), float32(chatBoxW), float32(panelH))
- rl.DrawRectangleRounded(chatRec, 0.04, 8, rl.NewColor(13, 17, 27, bgAlpha))
+ rl.DrawRectangleRounded(chatRec, 0.04, 8, chatPanelCol)
  rl.DrawRectangleRoundedLinesEx(chatRec, 0.04, 8, 1.2, borderCol)
 
  if chatActive {
  hdrRec := rl.NewRectangle(float32(chatX+2), float32(panelY+2), float32(chatBoxW-4), float32(headerH-1))
- rl.DrawRectangleRounded(hdrRec, 0.18, 6, rl.NewColor(20, 28, 44, 240))
- drawUIText("COMMS • /help /me /outfit /range /back /copykey • [Up/Dn] History", chatX+chatPadX, panelY+4, 13, rl.NewColor(125, 211, 252, 255))
+ rl.DrawRectangleRounded(hdrRec, 0.18, 6, chatHdrCol)
+ drawUIText("COMMS • /help /me /outfit /range /back /copykey • [Up/Dn] History", chatX+chatPadX, panelY+4, 13, chatHdrText)
  }
 
  rl.BeginScissorMode(chatX+4, panelY+headerH+2, chatBoxW-8, bodyH-4)
@@ -5581,16 +5608,24 @@ func main() {
  if chatActive {
  inputY := sh - 41
  inputH := int32(30)
+ inBg := rl.NewColor(17, 24, 38, 246)
+ inBorder := rl.NewColor(56, 189, 248, 245)
+ inText := rl.NewColor(165, 243, 252, 255)
+ if hasTh {
+ inBg = rl.NewColor(curTh.PanelCol.R, curTh.PanelCol.G, curTh.PanelCol.B, 246)
+ inBorder = curTh.AccentCol
+ inText = curTh.TextCol
+ }
  inRec := rl.NewRectangle(float32(chatX), float32(inputY), float32(chatBoxW), float32(inputH))
- rl.DrawRectangleRounded(inRec, 0.22, 8, rl.NewColor(17, 24, 38, 246))
- rl.DrawRectangleRoundedLinesEx(inRec, 0.22, 8, 1.3, rl.NewColor(56, 189, 248, 245))
+ rl.DrawRectangleRounded(inRec, 0.22, 8, inBg)
+ rl.DrawRectangleRoundedLinesEx(inRec, 0.22, 8, 1.3, inBorder)
  cursorBlink := "|"
  if int(rl.GetTime()*2.2)%2 == 1 {
  cursorBlink = " "
  }
  renderedInput := fitInputTail("> ", chatInput, cursorBlink, 17, chatBoxW-20)
  rl.BeginScissorMode(chatX+6, inputY+2, chatBoxW-12, inputH-4)
- drawUIText(renderedInput, chatX+10, inputY+6, 17, rl.NewColor(165, 243, 252, 255))
+ drawUIText(renderedInput, chatX+10, inputY+6, 17, inText)
  rl.EndScissorMode()
  } else if cfg.ShowHints {
  hintTxt := "[I] Inventory | [C] 3rd-Person | [F] Walk/Fly | [R] Spawn | [T] Chat | [V] Voice | [Tab] Worlds | [F1] Help | [F2] Settings"
@@ -5599,9 +5634,17 @@ func main() {
  }
  dockW := uiTextWidth(hintTxt, 14) + 22
  dockRec := rl.NewRectangle(12, float32(sh-34), float32(dockW), 24)
- rl.DrawRectangleRounded(dockRec, 0.32, 6, rl.NewColor(13, 17, 27, 195))
- rl.DrawRectangleRoundedLinesEx(dockRec, 0.32, 6, 1.0, rl.NewColor(54, 72, 104, 180))
- drawUIText(hintTxt, 23, sh-29, 14, rl.NewColor(180, 194, 216, 235))
+ dockBg := rl.NewColor(13, 17, 27, 195)
+ dockBorder := rl.NewColor(54, 72, 104, 180)
+ dockText := rl.NewColor(180, 194, 216, 235)
+ if hasTh {
+ dockBg = rl.NewColor(curTh.PanelCol.R, curTh.PanelCol.G, curTh.PanelCol.B, 210)
+ dockBorder = curTh.BorderCol
+ dockText = curTh.MutedCol
+ }
+ rl.DrawRectangleRounded(dockRec, 0.32, 6, dockBg)
+ rl.DrawRectangleRoundedLinesEx(dockRec, 0.32, 6, 1.0, dockBorder)
+ drawUIText(hintTxt, 23, sh-29, 14, dockText)
  }
 
  if invOpen {
